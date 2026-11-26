@@ -17,8 +17,9 @@
 //! The media is LiveKit's Rust SDK, from our fork of it (`Cargo.toml`), which
 //! says a two-channel track is stereo. Without that, every bot is mono.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -491,9 +492,7 @@ struct SealedVoiceKey {
 async fn media_key(session: &BotSession, channel_id: &str) -> Result<Vec<u8>> {
     let deadline = Instant::now() + MEDIA_KEY_WAIT;
     loop {
-        let data = session
-            .call_function("get_channel_key", &json!({ "channel_id": channel_id }))
-            .await?;
+        let data = channel_key_answer(session, channel_id).await?;
         if let Ok(sealed) = serde_json::from_value::<SealedVoiceKey>(data["my_voice_key"].clone()) {
             return unwrap_key(session.chat_identity(), &sealed.wrapped)
                 .ok_or_else(|| BotError::new("the media key sealed for this bot does not open"));
@@ -506,6 +505,43 @@ async fn media_key(session: &BotSession, channel_id: &str) -> Result<Vec<u8>> {
         }
         tokio::time::sleep(MEDIA_KEY_POLL).await;
     }
+}
+
+/// Servers without `my_channel_key`, which are asked the edge function from
+/// then on.
+static KEY_BY_FUNCTION: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// This bot's answer about `channel_id`'s keys: `my_channel_key`, one database
+/// call, on a server that has it (self-host 1.9.1), and the `get_channel_key`
+/// edge function, which answers the same, on one that does not.
+async fn channel_key_answer(session: &BotSession, channel_id: &str) -> Result<Value> {
+    let by_function = KEY_BY_FUNCTION
+        .lock()
+        .map(|servers| servers.contains(session.url()))
+        .unwrap_or(false);
+    if !by_function {
+        match session
+            .rpc::<Value>("my_channel_key", &json!({ "p_channel": channel_id }))
+            .await
+        {
+            Ok(answer) => return Ok(answer.unwrap_or(Value::Null)),
+            Err(e) if is_missing_call(&e) => {
+                if let Ok(mut servers) = KEY_BY_FUNCTION.lock() {
+                    servers.insert(session.url().to_owned());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    session
+        .call_function("get_channel_key", &json!({ "channel_id": channel_id }))
+        .await
+}
+
+/// PostgREST's answer for a function the server does not have: an older
+/// server, not a refusal.
+fn is_missing_call(e: &BotError) -> bool {
+    e.status == Some(404) && e.message.contains("PGRST202")
 }
 
 /// Where this server's LiveKit lives, for a server whose token reply does not
@@ -580,6 +616,24 @@ impl FrameCutter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_function_sends_a_bot_to_the_edge_function() {
+        let missing = BotError::with_status(
+            r#"rpc/my_channel_key: 404: {"code":"PGRST202","message":"Could not find the function"}"#,
+            404,
+        );
+        assert!(is_missing_call(&missing));
+        let refused = BotError::with_status(
+            r#"rpc/my_channel_key: 400: {"code":"P0001","message":"channel_not_found"}"#,
+            400,
+        );
+        assert!(!is_missing_call(&refused));
+        assert!(!is_missing_call(&BotError::with_status(
+            "404: not here",
+            404
+        )));
+    }
 
     fn pcm(samples: impl IntoIterator<Item = i16>) -> Vec<u8> {
         samples.into_iter().flat_map(i16::to_le_bytes).collect()

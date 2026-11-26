@@ -281,7 +281,7 @@ impl BotSession {
     /// Publish this bot's chat public key so members can seal things to it.
     ///
     /// Idempotent. Without it a bot is invisible to the sealing loop:
-    /// `get_channel_key` lists only bots that have published one, so it would
+    /// the channel key answer lists only bots that have published one, so it would
     /// wait forever for a media key nobody can produce.
     pub async fn publish_chat_key(&self) -> Result<()> {
         let me = self.require_user_id()?;

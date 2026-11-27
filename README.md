@@ -104,6 +104,15 @@ once LiveKit ships the fix. The TypeScript SDK gets the same fix through
 Listeners hear the stereo on Rift 1.5.0-beta.1 or newer; an older Rift plays it in
 mono.
 
+A key rotation mid-call is followed. Removing somebody from a channel rotates
+its key, and the members in the call seal the bot a new media key within a
+second; the server rings the bot (`voice_key`, Rift self-host 1.9.1 or newer)
+and the connection takes it. Without the ring, on an older server or from
+`voice::join_voice` outside a `Bot`, it reads its key again every 30 seconds.
+What was in flight under the old key is lost, a beat of silence. Earlier
+versions set the key once, at the join, and a bot playing through a rotation
+went unheard until it joined again.
+
 Members see the bot come and go. `join_voice` tells the server's members which
 channel the bot is in, and the connection tells them again when it closes, for
 any reason, the way a member's app does when it moves. Before 0.1.1 a bot said

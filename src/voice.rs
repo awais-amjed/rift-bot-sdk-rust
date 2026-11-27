@@ -78,6 +78,11 @@ const QUEUE_MS: u32 = 500;
 const MEDIA_KEY_WAIT: Duration = Duration::from_secs(15);
 const MEDIA_KEY_POLL: Duration = Duration::from_millis(500);
 
+/// How often a bot in a call reads its media key again with no ring to say
+/// it changed: the backstop for a ring that never arrived, as the message poll
+/// is for messages. A ring (088) is how it normally hears, within a second.
+const MEDIA_KEY_RECHECK: Duration = Duration::from_secs(30);
+
 /// What [`join_voice`] connects as.
 #[derive(Debug, Clone, Default)]
 pub struct VoiceOptions {
@@ -364,6 +369,18 @@ pub async fn join_voice(
     channel_id: &str,
     options: &VoiceOptions,
 ) -> Result<VoiceConnection> {
+    join_voice_following(session, channel_id, options, None).await
+}
+
+/// [`join_voice`], hearing on `key_rings` the channels a member just sealed
+/// this bot a media key in. [`Bot`](crate::Bot) passes its own; without them
+/// the call still follows a rotation, by [`MEDIA_KEY_RECHECK`] alone.
+pub(crate) async fn join_voice_following(
+    session: &BotSession,
+    channel_id: &str,
+    options: &VoiceOptions,
+    key_rings: Option<tokio::sync::broadcast::Receiver<String>>,
+) -> Result<VoiceConnection> {
     // The media key first: without it the bot would connect, publish frames
     // nobody can decrypt, and look like a working bot everyone has muted.
     let key = media_key(session, channel_id).await?;
@@ -387,7 +404,17 @@ pub async fn join_voice(
         Some(url) if !url.is_empty() => url.to_string(),
         _ => livekit_url(session).await?,
     };
-    let mut voice = connect(channel_id, &url, token, &key).await?;
+    let mut voice = connect(channel_id, &url, token, &key.key).await?;
+    if let Some(provider) = voice.room.e2ee_manager().key_provider() {
+        tokio::spawn(follow_media_key(
+            session.clone(),
+            channel_id.to_string(),
+            key.version,
+            provider,
+            voice.closed.clone(),
+            key_rings,
+        ));
+    }
 
     // Members are told the bot arrived, and told again when it is gone for
     // any reason, so nobody draws it in a call it has left.
@@ -478,8 +505,91 @@ fn watch_room(
 
 #[derive(Deserialize)]
 struct SealedVoiceKey {
+    key_version: i64,
     #[serde(flatten)]
     wrapped: Wrapped,
+}
+
+/// This bot's media key in one channel, and the version of the channel's key
+/// it was derived from.
+struct MediaKey {
+    version: i64,
+    key: Vec<u8>,
+}
+
+/// The newest media key sealed for this bot in `channel_id`, if any. One read.
+async fn read_media_key(session: &BotSession, channel_id: &str) -> Result<Option<MediaKey>> {
+    let data = channel_key_answer(session, channel_id).await?;
+    let Ok(sealed) = serde_json::from_value::<SealedVoiceKey>(data["my_voice_key"].clone()) else {
+        return Ok(None);
+    };
+    let key = unwrap_key(session.chat_identity(), &sealed.wrapped)
+        .ok_or_else(|| BotError::new("the media key sealed for this bot does not open"))?;
+    Ok(Some(MediaKey {
+        version: sealed.key_version,
+        key,
+    }))
+}
+
+/// Keep the call on the newest media key for as long as it lasts.
+///
+/// A channel's key rotates when somebody is removed, and the members move the
+/// room to the new one within a second and seal this bot its media key under
+/// it: from then on they read the bot's frames with the new key, in the one
+/// slot a bot has. A bot still encrypting under the old one is heard by nobody
+/// (found live Nov 27 2026, silent until summoned again). So the key is read
+/// again when a member seals one (`key_rings`, self-host 088) and every
+/// [`MEDIA_KEY_RECHECK`] in case that ring was lost, and taken only when it is
+/// newer: a ring names nothing to believe, it only says when to look, and what
+/// is read comes through the same rules as at the join.
+///
+/// The old key is overwritten in place rather than added beside it, because a
+/// bot's frames always carry slot 0; what was in flight under it is lost,
+/// which is the beat of silence a bot hears at a rotation.
+async fn follow_media_key(
+    session: BotSession,
+    channel_id: String,
+    mut version: i64,
+    provider: KeyProvider,
+    mut closed: watch::Receiver<bool>,
+    mut key_rings: Option<tokio::sync::broadcast::Receiver<String>>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut recheck = tokio::time::interval(MEDIA_KEY_RECHECK);
+    recheck.tick().await;
+    loop {
+        tokio::select! {
+            _ = closed.wait_for(|c| *c) => return,
+            _ = recheck.tick() => {}
+            ring = async {
+                match key_rings.as_mut() {
+                    Some(rings) => rings.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match ring {
+                Ok(channel) if channel == channel_id => {}
+                Ok(_) => continue,
+                // Rings went by unread: one of them may have been this one.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => {
+                    key_rings = None;
+                    continue;
+                }
+            },
+        }
+        match read_media_key(&session, &channel_id).await {
+            Ok(Some(newer)) if newer.version > version => {
+                provider.set_shared_key(newer.key, BOT_KEY_INDEX);
+                log::info!(
+                    "voice: media key v{version} -> v{} in {channel_id}",
+                    newer.version
+                );
+                version = newer.version;
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("voice: could not read the media key again: {e}"),
+        }
+    }
 }
 
 /// The key this bot's media is encrypted with in `channel_id`.
@@ -489,13 +599,11 @@ struct SealedVoiceKey {
 /// into a channel is a race a bot that asked once always lost (0.7 s measured
 /// between the summon and the key). It still gives up, because waiting cannot
 /// help when nobody is there to seal.
-async fn media_key(session: &BotSession, channel_id: &str) -> Result<Vec<u8>> {
+async fn media_key(session: &BotSession, channel_id: &str) -> Result<MediaKey> {
     let deadline = Instant::now() + MEDIA_KEY_WAIT;
     loop {
-        let data = channel_key_answer(session, channel_id).await?;
-        if let Ok(sealed) = serde_json::from_value::<SealedVoiceKey>(data["my_voice_key"].clone()) {
-            return unwrap_key(session.chat_identity(), &sealed.wrapped)
-                .ok_or_else(|| BotError::new("the media key sealed for this bot does not open"));
+        if let Some(key) = read_media_key(session, channel_id).await? {
+            return Ok(key);
         }
         if Instant::now() >= deadline {
             return Err(BotError::new(

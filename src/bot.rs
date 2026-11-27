@@ -179,6 +179,9 @@ struct Inner {
     /// Per asker: whether a suggestion is being worked out, and the newest
     /// request that came in meanwhile. Only the last is worth answering.
     suggesting: Mutex<HashMap<String, Option<SuggestRequest>>>,
+    /// The channels a member just sealed this bot a media key in (088), for
+    /// the calls it is in to take up; see [`crate::voice`].
+    voice_keys: tokio::sync::broadcast::Sender<String>,
     stopped: watch::Sender<bool>,
 }
 
@@ -192,6 +195,10 @@ pub struct Bot {
 /// How often the backstop poll runs with Realtime on. Not how messages
 /// normally arrive, which is why it is half a minute.
 pub const DEFAULT_POLL: Duration = Duration::from_secs(30);
+
+/// What the database rings on the bot's own topic when a member seals it a
+/// media key (self-host 088): `{channel_id, key_version}`, never the key.
+pub const VOICE_KEY_EVENT: &str = "voice_key";
 
 #[derive(Deserialize)]
 struct CommandRow {
@@ -233,6 +240,7 @@ impl Bot {
                 on_suggest: Mutex::new(None),
                 on_error: Mutex::new(None),
                 suggesting: Mutex::new(HashMap::new()),
+                voice_keys: tokio::sync::broadcast::channel(16).0,
                 stopped,
             }),
         }
@@ -444,6 +452,13 @@ impl Bot {
                     // changed", and one drain answers all of them.
                     Heard::Event(event) if event.event == SUGGEST_EVENT => {
                         bot.suggest(&event.payload)
+                    }
+                    // A new media key: news for a call, not for the messages,
+                    // so no drain. Nobody listening is a bot in no call.
+                    Heard::Event(event) if event.event == VOICE_KEY_EVENT => {
+                        if let Some(channel) = event.payload["channel_id"].as_str() {
+                            let _ = bot.inner.voice_keys.send(channel.to_owned());
+                        }
                     }
                     Heard::Event(_) => bot.soon(),
                     Heard::Error(error) => bot.report(error),
@@ -869,7 +884,13 @@ impl Bot {
         channel_id: &str,
         options: &crate::voice::VoiceOptions,
     ) -> Result<crate::voice::VoiceConnection> {
-        crate::voice::join_voice(&self.inner.session, channel_id, options).await
+        crate::voice::join_voice_following(
+            &self.inner.session,
+            channel_id,
+            options,
+            Some(self.inner.voice_keys.subscribe()),
+        )
+        .await
     }
 
     /// Leave, and give back the welcome. Dropping the summon drops the media

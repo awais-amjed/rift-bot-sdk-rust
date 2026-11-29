@@ -231,6 +231,35 @@ struct Watch {
     reader: ChannelReader,
     last_seen: i64,
     handler: Handler<ChannelMessage>,
+    edits: Edits,
+}
+
+/// The edit each message was last handed on at, so a ring for something
+/// else about it (a reaction, a pin) does not hand it on again. Forgets
+/// everything past a thousand; the worst that costs is one edit handed on
+/// twice.
+#[derive(Default)]
+struct Edits(HashMap<i64, String>);
+
+impl Edits {
+    /// Whether `edited_at` is news for message `id`.
+    fn is_new(&mut self, id: i64, edited_at: &str) -> bool {
+        if self.0.get(&id).is_some_and(|seen| seen == edited_at) {
+            return false;
+        }
+        if self.0.len() >= 1000 {
+            self.0.clear();
+        }
+        self.0.insert(id, edited_at.to_string());
+        true
+    }
+}
+
+/// Edits rung since the last pass: channel messages by channel, and DMs.
+#[derive(Default)]
+struct Rung {
+    messages: Vec<(String, i64)>,
+    dms: Vec<i64>,
 }
 
 /// Cursors, one per source, advanced by what was delivered. Behind one async
@@ -241,6 +270,7 @@ struct Watch {
 struct Cursors {
     commands: Cursor,
     dms: Cursor,
+    dm_edits: Edits,
     watched: Vec<Watch>,
 }
 
@@ -268,6 +298,8 @@ struct Inner {
     /// next pass. Not the cursors' lock, which a pass holds across its
     /// handlers: a handler adding a watch waited on itself.
     new_watches: Mutex<Vec<Watch>>,
+    /// Edits the database rang, for the next pass to read.
+    rung: Mutex<Rung>,
     senders: SenderKeys,
     running: Mutex<Running>,
     on_message: Mutex<Option<Handler<BotMessage>>>,
@@ -297,6 +329,13 @@ pub const DEFAULT_POLL: Duration = Duration::from_secs(30);
 /// What the database rings on the bot's own topic when a member seals it a
 /// media key (self-host 088): `{channel_id, key_version}`, never the key.
 pub(crate) const VOICE_KEY_EVENT: &str = "voice_key";
+
+/// What the database rings when a channel message is edited or deleted:
+/// `{message_id, channel_id}`.
+const MESSAGE_CHANGED_EVENT: &str = "message_changed";
+
+/// The same for a DM: `{message_id}`.
+const DM_CHANGED_EVENT: &str = "dm_changed";
 
 #[derive(Deserialize)]
 struct CommandRow {
@@ -338,6 +377,7 @@ impl Bot {
                 cursors: tokio::sync::Mutex::new(Cursors::default()),
                 again: AtomicBool::new(false),
                 new_watches: Mutex::new(Vec::new()),
+                rung: Mutex::new(Rung::default()),
                 running: Mutex::new(Running::default()),
                 on_message: Mutex::new(None),
                 on_dm: Mutex::new(None),
@@ -430,6 +470,7 @@ impl Bot {
             reader,
             last_seen,
             handler: boxed(handler),
+            edits: Edits::default(),
         });
         Ok(Some(granted_from))
     }
@@ -578,6 +619,23 @@ impl Bot {
                         if let Some(channel) = event.payload["channel_id"].as_str() {
                             let _ = bot.inner.voice_keys.send(channel.to_owned());
                         }
+                    }
+                    // An edit: read that one row again in the next pass.
+                    Heard::Event(event) if event.event == MESSAGE_CHANGED_EVENT => {
+                        let p = &event.payload;
+                        if let (Some(channel), Some(id)) =
+                            (p["channel_id"].as_str(), p["message_id"].as_i64())
+                        {
+                            let mut rung = bot.inner.rung.lock().unwrap();
+                            rung.messages.push((channel.to_owned(), id));
+                        }
+                        bot.soon();
+                    }
+                    Heard::Event(event) if event.event == DM_CHANGED_EVENT => {
+                        if let Some(id) = event.payload["message_id"].as_i64() {
+                            bot.inner.rung.lock().unwrap().dms.push(id);
+                        }
+                        bot.soon();
                     }
                     Heard::Event(_) => bot.soon(),
                     Heard::Error(error) => bot.report(error),
@@ -847,7 +905,57 @@ impl Bot {
                 }
             }
         }
+        self.drain_edits(cursors, &mut errors).await;
         errors
+    }
+
+    /// Hand on again what was edited since it was delivered, with its
+    /// `edited_at` set. Only behind the cursor: a row past it arrives with
+    /// the next read, edited or not.
+    async fn drain_edits(&self, cursors: &mut Cursors, errors: &mut Vec<BotError>) {
+        let rung = std::mem::take(&mut *self.inner.rung.lock().unwrap());
+        for (channel, id) in rung.messages {
+            let Some(watch) = cursors
+                .watched
+                .iter_mut()
+                .find(|w| w.reader.channel_id() == channel && id <= w.last_seen)
+            else {
+                continue;
+            };
+            match watch.reader.read_one(id).await {
+                Ok(Some(message)) => {
+                    let edited = message.edited_at.clone();
+                    if edited.is_some_and(|at| watch.edits.is_new(id, &at))
+                        && let Some(error) = (watch.handler)(message).await
+                    {
+                        self.report(error);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        let handler = self.inner.on_dm.lock().unwrap().clone();
+        let Some(handler) = handler else {
+            return;
+        };
+        for id in rung.dms {
+            if id > cursors.dms.after || id <= cursors.dms.start {
+                continue;
+            }
+            match self.inner.dms.read_one(id).await {
+                Ok(Some(dm)) => {
+                    let edited = dm.edited_at.clone();
+                    if edited.is_some_and(|at| cursors.dm_edits.is_new(id, &at))
+                        && let Some(error) = handler(dm).await
+                    {
+                        self.report(error);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(e),
+            }
+        }
     }
 
     /// Commands and presses. Each is checked against its sender's signature,
@@ -1541,6 +1649,16 @@ mod tests {
             .expect("the pass finished");
         bot.drain().await;
         assert_eq!(bot.inner.cursors.lock().await.watched.len(), 1);
+    }
+
+    /// An edit is handed on once, and a ring for something else about the
+    /// message (a reaction, a pin) hands nothing on.
+    #[test]
+    fn an_edit_is_news_once() {
+        let mut edits = Edits::default();
+        assert!(edits.is_new(7, "t1"));
+        assert!(!edits.is_new(7, "t1"), "the same edit again is not news");
+        assert!(edits.is_new(7, "t2"));
     }
 
     #[test]

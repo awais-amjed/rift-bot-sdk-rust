@@ -138,7 +138,8 @@ Up to 0.2.3 a command was taken on the server's word alone. A command that
 arrives while a handler is still running is read as soon as that handler
 returns, not at the next poll. A handler that panics is reported through
 `on_error`, and the bot goes on. `watch_channel` may be called from inside a
-handler. An edge function's refusal keeps its `code`, and
+handler. A watched message or a DM that is edited after it was handed on is
+handed on again, with `edited_at` set. An edge function's refusal keeps its `code`, and
 `BotError::is_expired_session` says when signing in again will help.
 
 ## Documentation

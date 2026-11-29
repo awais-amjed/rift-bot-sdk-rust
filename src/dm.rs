@@ -32,6 +32,9 @@ pub struct DirectMessage {
     pub peer_id: String,
     pub text: String,
     pub sent_at: String,
+    /// Set when the sender edited it; an edit is handed on again, with this
+    /// set.
+    pub edited_at: Option<String>,
 }
 
 /// The most rows one read asks for.
@@ -58,6 +61,8 @@ struct DmRow {
     key_version: i64,
     signature: Option<String>,
     created_at: String,
+    #[serde(default)]
+    edited_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +112,7 @@ impl DirectMessages {
         let rows: Vec<DmRow> = self
             .session
             .select(&format!(
-                "dm_messages?select=id,sender_id,recipient_id,ciphertext,nonce,key_version,signature,created_at\
+                "dm_messages?select=id,sender_id,recipient_id,ciphertext,nonce,key_version,signature,created_at,edited_at\
                  &recipient_id=eq.{me}&id=gt.{after_id}&order=id.asc&limit={PAGE}"
             ))
             .await?;
@@ -124,6 +129,23 @@ impl DirectMessages {
             page.read_to = id;
         }
         Ok(page)
+    }
+
+    /// One DM to this bot by id, opened, or `None` when it is gone or does
+    /// not open. What an edit's ring is answered with.
+    pub async fn read_one(&self, id: i64) -> Result<Option<DirectMessage>> {
+        let me = self.session.require_user_id()?;
+        let rows: Vec<DmRow> = self
+            .session
+            .select(&format!(
+                "dm_messages?select=id,sender_id,recipient_id,ciphertext,nonce,key_version,signature,created_at,edited_at\
+                 &recipient_id=eq.{me}&id=eq.{id}"
+            ))
+            .await?;
+        match rows.into_iter().next() {
+            Some(row) => self.open_row(row).await,
+            None => Ok(None),
+        }
     }
 
     /// The newest id addressed to this bot, so a restart starts from *now*.
@@ -196,6 +218,7 @@ impl DirectMessages {
                 peer_id: row.sender_id,
                 text: decode_body(&plain),
                 sent_at: row.created_at,
+                edited_at: row.edited_at,
             }),
         )
     }

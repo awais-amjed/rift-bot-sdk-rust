@@ -63,6 +63,10 @@ pub struct ChannelMessage {
     pub sent_at: String,
     /// Which key version it was sealed under.
     pub key_version: i64,
+    /// Set when its author edited it. An edit is handed on again, with this
+    /// set: a moderation bot that saw only the first version could be
+    /// dodged by posting something harmless and editing it.
+    pub edited_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +79,8 @@ struct MessageRow {
     signature: Option<String>,
     key_version: i64,
     created_at: String,
+    #[serde(default)]
+    edited_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -219,7 +225,7 @@ impl ChannelReader {
         let rows: Vec<MessageRow> = self
             .session
             .select(&format!(
-                "messages?select=id,channel_id,sender_id,ciphertext,nonce,signature,key_version,created_at\
+                "messages?select=id,channel_id,sender_id,ciphertext,nonce,signature,key_version,created_at,edited_at\
                  &channel_id=eq.{}&id=gt.{after_id}&order=id.asc&limit={PAGE}",
                 self.channel_id
             ))
@@ -305,6 +311,33 @@ impl ChannelReader {
         }
     }
 
+    /// One message by id, opened, or `None` when it is gone or does not
+    /// open. What an edit's ring is answered with.
+    pub async fn read_one(&self, id: i64) -> Result<Option<ChannelMessage>> {
+        let rows: Vec<MessageRow> = self
+            .session
+            .select(&format!(
+                "messages?select=id,channel_id,sender_id,ciphertext,nonce,signature,key_version,created_at,edited_at\
+                 &channel_id=eq.{}&id=eq.{id}",
+                self.channel_id
+            ))
+            .await?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let (Some(sender_id), Some(signature)) = (row.sender_id.clone(), row.signature.clone())
+        else {
+            return Ok(None);
+        };
+        if row.key_version < 1 {
+            return Ok(None);
+        }
+        let Held::Key(key) = self.key_for(row.key_version).await? else {
+            return Ok(None);
+        };
+        self.open_row(row, &sender_id, &signature, &key).await
+    }
+
     /// What went wrong reading this channel since last asked, for the bot
     /// to report.
     pub(crate) fn take_problems(&self) -> Vec<String> {
@@ -339,6 +372,7 @@ impl ChannelReader {
                 text: decode_body(&plain),
                 sent_at: row.created_at,
                 key_version: row.key_version,
+                edited_at: row.edited_at,
             }),
         )
     }
@@ -588,6 +622,22 @@ mod tests {
         let later = f.reader.read_since(0).await.unwrap();
         assert_eq!(Fixture::ids(&later.messages), [10]);
         assert!(f.reader.take_problems()[0].contains("999999"));
+    }
+
+    /// Post something harmless, edit it into what the bot is there to
+    /// catch: the ring is answered with the row as it is now, saying so.
+    #[tokio::test]
+    async fn an_edited_message_reads_back_as_edited() {
+        let author = member();
+        let f = fixture(author.public_key).await;
+        let key = random_bytes::<32>();
+        f.grant(2, &key);
+        let mut row = sealed(CHANNEL, "now the bad words", &key, 2, &author);
+        row["edited_at"] = json!("2026-11-29T20:00:00Z");
+        f.row(7, row);
+        let message = f.reader.read_one(7).await.unwrap().unwrap();
+        assert_eq!(message.text, "now the bad words");
+        assert_eq!(message.edited_at.as_deref(), Some("2026-11-29T20:00:00Z"));
     }
 
     #[tokio::test]

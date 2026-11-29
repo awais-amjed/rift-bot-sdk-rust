@@ -285,7 +285,7 @@ impl BotSession {
     /// wait forever for a media key nobody can produce.
     pub async fn publish_chat_key(&self) -> Result<()> {
         let me = self.require_user_id()?;
-        self.patch(
+        self.patch_one(
             &format!("users?id=eq.{me}"),
             &json!({ "chat_public_key": b64(&self.inner.chat_identity.public_key) }),
         )
@@ -295,7 +295,7 @@ impl BotSession {
     /// Publish what this bot answers to, and what it does with what it is given.
     pub async fn publish_manifest(&self, manifest: &Value) -> Result<()> {
         let me = self.require_user_id()?;
-        self.patch(
+        self.patch_one(
             &format!("users?id=eq.{me}"),
             &json!({ "manifest": manifest }),
         )
@@ -369,6 +369,27 @@ impl BotSession {
             .rest(Method::DELETE, query)
             .header("Prefer", "return=minimal");
         send(req, query).await.map(drop)
+    }
+
+    /// A [`patch`](Self::patch) that must change a row, for a write whose
+    /// target can be gone: PostgREST answers 204 to one that matched nothing,
+    /// so a panel a moderator deleted was redrawn, unseen, for as long as the
+    /// song played. `query` names its rows with no `select`.
+    pub(crate) async fn patch_one(&self, query: &str, body: &Value) -> Result<()> {
+        let req = self
+            .rest(Method::PATCH, &format!("{query}&select=id"))
+            .header("Prefer", "return=representation")
+            .json(body);
+        expect_a_row(json_of(send(req, query).await?, query).await?, query)
+    }
+
+    /// [`remove`](Self::remove), for the same reason as
+    /// [`patch_one`](Self::patch_one).
+    pub(crate) async fn remove_one(&self, query: &str) -> Result<()> {
+        let req = self
+            .rest(Method::DELETE, &format!("{query}&select=id"))
+            .header("Prefer", "return=representation");
+        expect_a_row(json_of(send(req, query).await?, query).await?, query)
     }
 
     /// Send one Realtime broadcast without joining its topic: somebody else's
@@ -464,10 +485,10 @@ async fn call_function_with(
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| status.to_string());
-        return Err(BotError::with_status(
-            format!("{name} failed: {reason}"),
-            status,
-        ));
+        let code = json["code"].as_str().map(str::to_string);
+        return Err(
+            BotError::with_status(format!("{name} failed: {reason}"), status).with_code(code),
+        );
     }
     Ok(json["data"].clone())
 }
@@ -492,13 +513,32 @@ async fn send(req: RequestBuilder, what: &str) -> Result<Response> {
     }
     let status = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
-    Err(BotError::with_status(format!("{status}: {text}"), status))
+    // PostgREST's refusals are JSON with a `code`; Storage's and Realtime's
+    // may not be, and then there is none.
+    let code = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|body| body["code"].as_str().map(str::to_string));
+    Err(
+        BotError::with_status(format!("{}: {status}: {text}", path_of(what)), status)
+            .with_code(code),
+    )
 }
 
 async fn json_of<T: DeserializeOwned>(res: Response, what: &str) -> Result<T> {
     res.json()
         .await
         .map_err(|e| BotError::new(format!("{}: {}", path_of(what), plain(e))))
+}
+
+fn expect_a_row(rows: Vec<Value>, what: &str) -> Result<()> {
+    if rows.is_empty() {
+        return Err(BotError::new(format!(
+            "{}: no such row, or not this bot's to change",
+            path_of(what)
+        ))
+        .with_code(Some("not_found".into())));
+    }
+    Ok(())
 }
 
 fn path_of(query: &str) -> &str {
@@ -510,6 +550,9 @@ const RENEW_EARLY: Duration = Duration::from_secs(5 * 60);
 
 /// The soonest a renewal is tried again: never a tight loop.
 const RENEW_SOONEST: Duration = Duration::from_secs(30);
+
+/// The longest a bot waits before signing in again, whatever the token says.
+const RENEW_LATEST: Duration = Duration::from_secs(24 * 3600);
 
 /// How long from `now` (seconds since the epoch) until the session in `token`
 /// should be renewed.
@@ -528,7 +571,9 @@ pub(crate) fn renew_delay(token: &str, now: f64) -> Duration {
     };
     let wait = exp - RENEW_EARLY.as_secs_f64() - now;
     if wait.is_finite() && wait > RENEW_SOONEST.as_secs_f64() {
-        Duration::from_secs_f64(wait)
+        // Capped: an `exp` years out would overflow a Duration and panic,
+        // ending the renewer, and no session is meant to last a day.
+        Duration::from_secs_f64(wait.min(RENEW_LATEST.as_secs_f64()))
     } else {
         RENEW_SOONEST
     }
@@ -582,6 +627,15 @@ mod tests {
         assert_eq!(renew_delay(&token_expiring(now + 60.0), now), soonest);
         assert_eq!(renew_delay(&token_expiring(now - 60.0), now), soonest);
         assert_eq!(renew_delay("nonsense", now), soonest);
+    }
+
+    #[test]
+    fn an_absurd_expiry_waits_a_day_rather_than_panicking() {
+        let now = 1_800_000_000.0;
+        assert_eq!(
+            renew_delay(&token_expiring(1e300), now),
+            Duration::from_secs(24 * 3600)
+        );
     }
 
     #[test]

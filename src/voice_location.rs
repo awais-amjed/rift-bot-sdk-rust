@@ -77,7 +77,7 @@ pub(crate) async fn announce_place(
         .broadcast(&topic, VOICE_LOCATION_EVENT, &payload)
         .await;
     // An hour into a song the session has run out. Once more, signed in again.
-    if matches!(&result, Err(e) if e.status == Some(401)) {
+    if matches!(&result, Err(e) if e.is_expired_session()) {
         result = match session.login().await {
             Ok(()) => {
                 session

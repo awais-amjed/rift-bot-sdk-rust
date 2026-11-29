@@ -10,6 +10,11 @@ pub struct BotError {
     /// must hear about. Treating the second as the first meant a bot that
     /// could not do what it was asked looked like a bot nobody had asked.
     pub status: Option<u16>,
+    /// The refusal's code, when the server gave one: an edge function's
+    /// `code` (`token_invalid`, `not_authorized`, …) or PostgREST's
+    /// (`PGRST202`, `42501`, …). An edge function answers 200 whatever went
+    /// wrong, so this, not the status, is what says which refusal it was.
+    pub code: Option<String>,
 }
 
 impl BotError {
@@ -17,6 +22,7 @@ impl BotError {
         Self {
             message: message.into(),
             status: None,
+            code: None,
         }
     }
 
@@ -24,7 +30,21 @@ impl BotError {
         Self {
             message: message.into(),
             status: Some(status),
+            code: None,
         }
+    }
+
+    pub(crate) fn with_code(mut self, code: Option<String>) -> Self {
+        self.code = code;
+        self
+    }
+
+    /// Whether this is a session that ran out, which signing in again
+    /// recovers: a 401 from the database, or an edge function's
+    /// `token_invalid`, which arrives at 200 like every answer they give.
+    /// What [`Bot::renew_session`](crate::Bot::renew_session) is for.
+    pub fn is_expired_session(&self) -> bool {
+        self.status == Some(401) || self.code.as_deref() == Some("token_invalid")
     }
 }
 

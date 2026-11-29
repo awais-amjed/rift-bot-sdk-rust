@@ -33,6 +33,14 @@ const KEY_REFETCH: Duration = Duration::from_secs(30);
 /// it, every pass, with no ceiling.
 const PAGE: usize = 200;
 
+/// How long a read waits on a version with no key while messages under
+/// versions it holds keep coming after it. A real rotation is sealed to this
+/// bot by the first member who opens the channel, and they open it to write,
+/// so a missing key with members writing past it is a row stamped with a
+/// version the channel never had. Any member could stall a moderation bot for
+/// good with one; after this long it is skipped, and said.
+const STALL_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// One read of a channel, from [`ChannelReader::read_since`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChannelPage {
@@ -98,6 +106,9 @@ struct Keys {
     /// What went wrong that nobody has been told yet.
     problems: Vec<String>,
     loaded_at: Option<Instant>,
+    /// The version a read is held up at, while later rows are readable, and
+    /// since when.
+    stalled: Option<(i64, Instant)>,
 }
 
 /// What this bot holds for one key version.
@@ -127,6 +138,7 @@ impl ChannelReader {
                 unopenable: HashSet::new(),
                 problems: Vec::new(),
                 loaded_at: None,
+                stalled: None,
             }),
         }
     }
@@ -218,7 +230,8 @@ impl ChannelReader {
             more: full,
             ..ChannelPage::default()
         };
-        for row in rows {
+        let versions: Vec<i64> = rows.iter().map(|r| r.key_version).collect();
+        for (at, row) in rows.into_iter().enumerate() {
             let id = row.id;
             // A row with no sender is a webhook post or a system notice:
             // neither sealed nor signed, and withheld by the policy anyway.
@@ -237,6 +250,10 @@ impl ChannelReader {
                     page.read_to = id;
                     continue;
                 }
+                Held::NotYet if self.given_up_on(row.key_version, &versions[at + 1..]) => {
+                    page.read_to = id;
+                    continue;
+                }
                 Held::NotYet => {
                     page.more = false;
                     break;
@@ -248,6 +265,44 @@ impl ChannelReader {
             page.read_to = id;
         }
         Ok(page)
+    }
+
+    /// Whether to stop waiting for `version`: [`STALL_LIMIT`] has passed with
+    /// rows after it under versions this bot holds. Waiting starts over when
+    /// there are none, which is a rotation nobody has written past yet.
+    fn given_up_on(&self, version: i64, later: &[i64]) -> bool {
+        let mut keys = self.keys.lock().unwrap();
+        if !later.iter().any(|v| keys.by_version.contains_key(v)) {
+            keys.stalled = None;
+            return false;
+        }
+        match keys.stalled {
+            Some((v, since)) if v == version => {
+                if since.elapsed() < STALL_LIMIT {
+                    return false;
+                }
+                keys.stalled = None;
+                keys.unopenable.insert(version);
+                keys.problems.push(format!(
+                    "channel {}: no key arrived for version {version} while members wrote \
+                     past it; its messages are skipped",
+                    self.channel_id
+                ));
+                true
+            }
+            _ => {
+                keys.stalled = Some((version, Instant::now()));
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn backdate_stall(&self, by: Duration) {
+        let mut keys = self.keys.lock().unwrap();
+        if let Some((_, since)) = keys.stalled.as_mut() {
+            *since -= by;
+        }
     }
 
     /// What went wrong reading this channel since last asked, for the bot
@@ -511,6 +566,28 @@ mod tests {
         let problems = f.reader.take_problems();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("version 3"));
+    }
+
+    /// One row stamped with a version the channel never had, and members
+    /// writing on past it: waited for a while, then skipped and said.
+    #[tokio::test]
+    async fn a_version_that_never_comes_is_given_up_on() {
+        let author = member();
+        let f = fixture(author.public_key).await;
+        let two = random_bytes::<32>();
+        f.grant(2, &two);
+        f.row(
+            9,
+            sealed(CHANNEL, "bogus", &random_bytes::<32>(), 999_999, &author),
+        );
+        f.row(10, sealed(CHANNEL, "still talking", &two, 2, &author));
+        let first = f.reader.read_since(0).await.unwrap();
+        assert!(first.messages.is_empty(), "waits at first");
+        assert_eq!(first.read_to, 0);
+        f.reader.backdate_stall(STALL_LIMIT);
+        let later = f.reader.read_since(0).await.unwrap();
+        assert_eq!(Fixture::ids(&later.messages), [10]);
+        assert!(f.reader.take_problems()[0].contains("999999"));
     }
 
     #[tokio::test]

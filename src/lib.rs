@@ -30,7 +30,7 @@ mod voice_location;
 
 pub use bot::{Bot, BotMessage, DEFAULT_POLL, HandlerOutput, PanelOptions};
 pub use channel::{ChannelMessage, ChannelPage, ChannelReader};
-pub use dm::{DirectMessage, DirectMessages};
+pub use dm::{DirectMessage, DirectMessages, DmPage};
 pub use error::{BotError, Result};
 pub use invite::{Invite, parse_invite};
 pub use seed::{create_seed, load_seed};

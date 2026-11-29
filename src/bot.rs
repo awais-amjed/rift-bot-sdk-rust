@@ -171,9 +171,13 @@ fn panic_text(error: tokio::task::JoinError) -> String {
 
 /// How far behind its cursor a command or DM read looks again. Ids are taken
 /// when a row is inserted and seen when it commits, so 101 can be read before
-/// 100 commits; a cursor at 101 skipped 100 for good. Read in the clear for
-/// this bot alone, the rows in this stretch are few.
-const OVERLAP: i64 = 1000;
+/// 100 commits; a cursor at 101 skipped 100 for good. Smaller than [`PAGE`],
+/// so the stretch looked at again can never fill a read: at most one row an
+/// id.
+const OVERLAP: i64 = 100;
+
+/// The most command rows one read asks for.
+const PAGE: usize = 500;
 
 /// A cursor that looks back [`OVERLAP`] ids and remembers what it handed on
 /// there, so nothing is delivered twice. Never behind where it started:
@@ -197,6 +201,12 @@ impl Cursor {
     /// Where the next read starts.
     fn floor(&self) -> i64 {
         (self.after - OVERLAP).max(self.start)
+    }
+
+    /// Move on past rows a read looked at and left out: they never open, and
+    /// a cursor held behind them by what opened stood still for good.
+    fn read_to(&mut self, id: i64) {
+        self.after = self.after.max(id);
     }
 
     /// Whether `id` is new: false for one delivered already, or one from
@@ -769,26 +779,41 @@ impl Bot {
     /// others are still read.
     async fn drain_with(&self, cursors: &mut Cursors) -> Vec<BotError> {
         let mut errors = Vec::new();
-        if let Err(e) = self.drain_commands(&mut cursors.commands).await {
-            errors.push(e);
+        loop {
+            match self.drain_commands(&mut cursors.commands).await {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e) => {
+                    errors.push(e);
+                    break;
+                }
+            }
         }
 
         // The same pass, not a second timer: one cursor per source, but one
         // drain, so a slow handler cannot let them overlap.
         let dm_handler = self.inner.on_dm.lock().unwrap().clone();
         if let Some(handler) = dm_handler {
-            match self.inner.dms.since(cursors.dms.floor()).await {
-                Ok(dms) => {
-                    for dm in dms {
-                        if !cursors.dms.take(dm.id) {
-                            continue;
-                        }
-                        if let Some(error) = handler(dm).await {
-                            self.report(error);
-                        }
+            loop {
+                let page = match self.inner.dms.read_since(cursors.dms.floor()).await {
+                    Ok(page) => page,
+                    Err(e) => {
+                        errors.push(e);
+                        break;
+                    }
+                };
+                for dm in page.messages {
+                    if !cursors.dms.take(dm.id) {
+                        continue;
+                    }
+                    if let Some(error) = handler(dm).await {
+                        self.report(error);
                     }
                 }
-                Err(e) => errors.push(e),
+                cursors.dms.read_to(page.read_to);
+                if !page.more {
+                    break;
+                }
             }
         }
 
@@ -828,18 +853,20 @@ impl Bot {
     /// Commands and presses. Each is checked against its sender's signature,
     /// as channel rows and DMs are: the one thing every bot acts on rested on
     /// the server's insert policy alone, which a bot cannot see. One that
-    /// fails is dropped without a word, as the app drops one.
-    async fn drain_commands(&self, cursor: &mut Cursor) -> Result<()> {
+    /// fails is dropped without a word, as the app drops one. True when the
+    /// page was full and more may wait.
+    async fn drain_commands(&self, cursor: &mut Cursor) -> Result<bool> {
         let me = self.inner.session.require_user_id()?;
         let rows: Vec<CommandRow> = self
             .inner
             .session
             .select(&format!(
                 "messages?select=id,channel_id,sender_id,ciphertext,nonce,key_version,signature,\
-                 action_id,action_value,reply_to&to_bot=eq.{me}&id=gt.{}&order=id.asc",
+                 action_id,action_value,reply_to&to_bot=eq.{me}&id=gt.{}&order=id.asc&limit={PAGE}",
                 cursor.floor()
             ))
             .await?;
+        let full = rows.len() >= PAGE;
         let handler = self.inner.on_message.lock().unwrap().clone();
         for row in rows {
             if row.id <= cursor.floor() || cursor.delivered.contains(&row.id) {
@@ -881,7 +908,7 @@ impl Bot {
                 self.report(error);
             }
         }
-        Ok(())
+        Ok(full)
     }
 
     async fn newest_command_id(&self) -> Result<i64> {
@@ -1521,7 +1548,7 @@ mod tests {
         let mut cursor = Cursor::starting_at(0);
         assert!(cursor.take(10));
         assert!(!cursor.take(10));
-        assert!(cursor.take(5_000));
+        assert!(cursor.take(500));
         assert!(!cursor.take(10), "behind the overlap now");
         assert_eq!(cursor.delivered.len(), 1);
     }

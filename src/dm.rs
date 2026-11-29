@@ -34,6 +34,20 @@ pub struct DirectMessage {
     pub sent_at: String,
 }
 
+/// The most rows one read asks for.
+const PAGE: usize = 500;
+
+/// One read of a bot's DMs, from [`DirectMessages::read_since`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmPage {
+    /// What opened, oldest first.
+    pub messages: Vec<DirectMessage>,
+    /// The last id this read looked at: where the next one starts.
+    pub read_to: i64,
+    /// Whether more rows may be waiting past this page.
+    pub more: bool,
+}
+
 #[derive(Deserialize)]
 struct DmRow {
     id: i64,
@@ -78,24 +92,38 @@ impl DirectMessages {
         }
     }
 
-    /// Everything sent to this bot after `after_id`, oldest first. A row that
-    /// cannot be trusted or opened is left out.
+    /// Sent to this bot after `after_id`, oldest first, one page of them. A
+    /// row that cannot be trusted or opened is left out.
     pub async fn since(&self, after_id: i64) -> Result<Vec<DirectMessage>> {
+        Ok(self.read_since(after_id).await?.messages)
+    }
+
+    /// [`since`](Self::since), saying how far it read. A row left out still
+    /// moves `read_to`: a cursor moved only by what opened stood still behind
+    /// a page of rows that never would, and one member sending that many
+    /// blinded the bot to every DM after them.
+    pub async fn read_since(&self, after_id: i64) -> Result<DmPage> {
         let me = self.session.require_user_id()?;
         let rows: Vec<DmRow> = self
             .session
             .select(&format!(
                 "dm_messages?select=id,sender_id,recipient_id,ciphertext,nonce,key_version,signature,created_at\
-                 &recipient_id=eq.{me}&id=gt.{after_id}&order=id.asc"
+                 &recipient_id=eq.{me}&id=gt.{after_id}&order=id.asc&limit={PAGE}"
             ))
             .await?;
-        let mut out = Vec::new();
+        let mut page = DmPage {
+            messages: Vec::new(),
+            read_to: after_id,
+            more: rows.len() >= PAGE,
+        };
         for row in rows {
+            let id = row.id;
             if let Some(message) = self.open_row(row).await? {
-                out.push(message);
+                page.messages.push(message);
             }
+            page.read_to = id;
         }
-        Ok(out)
+        Ok(page)
     }
 
     /// The newest id addressed to this bot, so a restart starts from *now*.
@@ -263,6 +291,9 @@ mod tests {
         );
         rows.lock().unwrap().push(merged(base, forged));
 
+        // The forged one is left out and still read past, so a page of them
+        // cannot hold the cursor behind it.
+        assert_eq!(dms.read_since(0).await.unwrap().read_to, 4);
         let got = dms.since(0).await.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(

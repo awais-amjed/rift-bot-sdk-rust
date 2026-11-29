@@ -39,6 +39,11 @@ pub enum Heard {
 
 const HEARTBEAT: Duration = Duration::from_secs(25);
 
+/// How long the socket may take to open, TLS and upgrade included. Without a
+/// deadline a server that took the connection and never finished the
+/// handshake held the listener for good, with no error and no retry.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Backoff between reconnects: quick at first, then out of the way.
 const RETRY: [Duration; 5] = [
     Duration::from_secs(1),
@@ -76,6 +81,9 @@ enum Incoming {
     /// (`phx_close`), the topic's process failed (`phx_error`), or something
     /// was sent to a topic already closed ("unmatched topic").
     Closed,
+    /// A frame for this socket that is not about the topic: a heartbeat's
+    /// reply, or a close of an older join of it.
+    Other,
     Nothing,
 }
 
@@ -156,9 +164,20 @@ impl Protocol {
         let Ok(frame) = serde_json::from_str::<Value>(text) else {
             return Incoming::Nothing;
         };
+        if frame["topic"].as_str() == Some("phoenix") {
+            return Incoming::Other;
+        }
         if frame["topic"].as_str() != Some(&self.topic) {
             return Incoming::Nothing;
         }
+        // Realtime drops the older of two joins of one topic and closes it
+        // with that join's ref. Read as this join's close, the next rejoin
+        // closed this one in turn, once a second for good. A close with no
+        // ref is the server's own (the token ran out).
+        let ours = match frame["ref"].as_str() {
+            None => true,
+            Some(r) => Some(r) == self.join_ref.as_deref(),
+        };
         let payload = &frame["payload"];
         match frame["event"].as_str() {
             Some("broadcast") => match payload["event"].as_str() {
@@ -171,7 +190,8 @@ impl Protocol {
                 }),
                 None => Incoming::Nothing,
             },
-            Some("phx_close" | "phx_error") => Incoming::Closed,
+            Some("phx_close" | "phx_error") if ours => Incoming::Closed,
+            Some("phx_close" | "phx_error") => Incoming::Other,
             Some("phx_reply") => match payload["status"].as_str() {
                 Some("ok") if frame["ref"].as_str() == self.join_ref.as_deref() => Incoming::Joined,
                 Some("error") => match &payload["response"]["reason"] {
@@ -283,11 +303,14 @@ async fn session(
 ) -> Result<(), BotError> {
     let fail =
         |e: &dyn std::fmt::Display| BotError::new(format!("realtime: {}: {e}", options.topic));
-    let (socket, _) = tokio_tungstenite::connect_async(url)
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
         .await
+        .map_err(|_| fail(&"timed out opening the socket"))?
         .map_err(|e| fail(&e))?;
     let (mut write, mut read) = socket.split();
-    *attempt = 0;
+    // The backoff starts over at a join, not at a connection: a server that
+    // takes the socket and closes it at once would otherwise be asked again
+    // every second for good.
 
     let mut protocol = Protocol::new(&options.topic, options.presence.clone());
     let join = protocol.join(&token.borrow_and_update());
@@ -296,22 +319,33 @@ async fn session(
         .await
         .map_err(|e| fail(&e))?;
 
-    // Whether the server accepted the latest join and has not let go since,
-    // and when to join again after it did: the same backoff a dropped socket
-    // waits, with whatever token is newest by then.
+    // Whether the server accepted the latest join and has not let go since;
+    // whether a join is out with no answer yet; and when to join again after
+    // the server let go or refused: the same backoff a dropped socket waits,
+    // with whatever token is newest by then.
     let mut joined = false;
+    let mut join_pending = true;
     let mut rejoin: Option<tokio::time::Instant> = None;
+    // Whether anything came back since the last heartbeat went out. A
+    // half-open socket is otherwise noticed only when the kernel gives up
+    // retransmitting, minutes later, and the topic is deaf all that time.
+    let mut heard = true;
     let mut heartbeat =
         tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
     loop {
         let frame = tokio::select! {
             frame = read.next() => frame,
             _ = heartbeat.tick() => {
+                if !heard {
+                    return Err(fail(&"the server stopped answering heartbeats"));
+                }
+                heard = false;
                 write.send(Message::text(protocol.heartbeat().to_string())).await.map_err(|e| fail(&e))?;
                 continue;
             }
             _ = tokio::time::sleep_until(rejoin.unwrap_or_else(tokio::time::Instant::now)), if rejoin.is_some() => {
                 rejoin = None;
+                join_pending = true;
                 let join = protocol.join(&token.borrow_and_update());
                 write.send(Message::text(join.to_string())).await.map_err(|e| fail(&e))?;
                 continue;
@@ -320,17 +354,26 @@ async fn session(
                 if changed.is_err() {
                     return Ok(()); // The listener was dropped.
                 }
+                // A join already out is left to be answered: a second one
+                // makes the server close the first, which used to read as
+                // this topic closing. Refused for its old token, it is
+                // joined again with this one.
+                if !joined && join_pending {
+                    continue;
+                }
                 let token = token.borrow_and_update().clone();
                 let message = if joined {
                     protocol.access_token(&token)
                 } else {
                     rejoin = None;
+                    join_pending = true;
                     protocol.join(&token)
                 };
                 write.send(Message::text(message.to_string())).await.map_err(|e| fail(&e))?;
                 continue;
             }
         };
+        heard = true;
         let text = match frame {
             None => return Ok(()),
             Some(Err(e)) => return Err(fail(&e)),
@@ -346,6 +389,8 @@ async fn session(
             }
             Incoming::Joined => {
                 joined = true;
+                join_pending = false;
+                rejoin = None;
                 *attempt = 0;
                 connected.store(true, Ordering::Relaxed);
                 if let Some(track) = protocol.track() {
@@ -360,9 +405,21 @@ async fn session(
                     "realtime: {}: {reason}",
                     options.topic
                 ))));
+                // Tried again, with the newest token, on the same backoff. A
+                // server coming back from a restart refuses joins for a moment
+                // (its tenant not up, the join limit hit as every client
+                // returns), and a refusal left standing kept the bot off the
+                // topic until the next renewal, most of an hour.
+                join_pending = false;
+                if !joined && rejoin.is_none() {
+                    rejoin =
+                        Some(tokio::time::Instant::now() + RETRY[(*attempt).min(RETRY.len() - 1)]);
+                    *attempt += 1;
+                }
             }
             Incoming::Closed => {
                 joined = false;
+                join_pending = false;
                 connected.store(false, Ordering::Relaxed);
                 if rejoin.is_none() {
                     rejoin =
@@ -370,7 +427,7 @@ async fn session(
                     *attempt += 1;
                 }
             }
-            Incoming::Nothing => {}
+            Incoming::Other | Incoming::Nothing => {}
         }
     }
 }
@@ -472,6 +529,83 @@ mod tests {
             )),
             Incoming::Closed
         );
+    }
+
+    /// The close of an older join of the topic is not this join's: read as
+    /// one, every rejoin closed the one before, once a second for good.
+    #[test]
+    fn only_this_joins_close_closes_it() {
+        let mut p = Protocol::new("user:abc", None);
+        let old = p.join("t");
+        let new = p.join("t");
+        let close = |r: &Value| {
+            frame(
+                json!({ "topic": "realtime:user:abc", "event": "phx_close", "ref": r, "payload": {} }),
+            )
+        };
+        assert_eq!(p.read(&close(&old["ref"])), Incoming::Other);
+        assert_eq!(p.read(&close(&new["ref"])), Incoming::Closed);
+        let heartbeat_reply = frame(json!({
+            "topic": "phoenix", "event": "phx_reply", "ref": "9",
+            "payload": { "status": "ok", "response": {} },
+        }));
+        assert_eq!(p.read(&heartbeat_reply), Incoming::Other);
+    }
+
+    /// A server back from a restart refuses joins for a moment. The refusal
+    /// is reported and the topic joined again, not left until the token next
+    /// changes, most of an hour later.
+    #[tokio::test]
+    async fn a_refused_join_is_tried_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, mut seen) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut refuse = true;
+            while let Some(Ok(message)) = ws.next().await {
+                let Ok(text) = message.to_text() else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(text).unwrap();
+                if frame["event"] != "phx_join" {
+                    continue;
+                }
+                seen_tx.send(frame.clone()).unwrap();
+                let (status, response) = if refuse {
+                    (json!("error"), json!({ "reason": "Tenant not ready" }))
+                } else {
+                    (json!("ok"), json!({}))
+                };
+                refuse = false;
+                let reply = json!({ "topic": "realtime:user:abc", "event": "phx_reply",
+                    "ref": frame["ref"], "payload": { "status": status, "response": response } });
+                ws.send(Message::text(reply.to_string())).await.unwrap();
+            }
+        });
+        let (rt, mut heard) = RealtimeListener::start(RealtimeOptions {
+            url: format!("http://127.0.0.1:{port}"),
+            anon_key: "anon".into(),
+            token: "t".into(),
+            topic: "user:abc".into(),
+            presence: None,
+        });
+        let next = async |seen: &mut mpsc::UnboundedReceiver<Value>| {
+            tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .expect("not joined again")
+                .unwrap()
+        };
+        assert_eq!(next(&mut seen).await["event"], "phx_join");
+        match heard.recv().await.unwrap() {
+            Heard::Error(e) => assert!(e.message.contains("Tenant not ready")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(next(&mut seen).await["event"], "phx_join");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rt.connected());
+        rt.stop();
     }
 
     #[test]

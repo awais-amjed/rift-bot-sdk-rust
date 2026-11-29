@@ -12,7 +12,7 @@ reads a channel if an admin hands it that channel's key.
 
 ```toml
 [dependencies]
-rift-bot = "0.1"
+rift-bot = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 ```
 
@@ -80,7 +80,7 @@ explains each of these; the calls here have the same names in snake case.
 Behind the `voice` feature, so a text bot never builds a WebRTC stack:
 
 ```toml
-rift-bot = { version = "0.1", features = ["voice"] }
+rift-bot = { version = "0.2", features = ["voice"] }
 ```
 
 The first build downloads LiveKit's prebuilt WebRTC library. On Linux the
@@ -119,6 +119,27 @@ any reason, the way a member's app does when it moves. Before 0.1.1 a bot said
 nothing, and a member's sidebar could keep drawing it in a call it had left
 until that member restarted Rift. `leave()` returns once they have been told
 (five seconds at most).
+
+`stop()` then `play(next)` is a skip: the new `play` waits the moment it
+takes for the stopped one to take its track down, and a stop reaches only the
+play it was meant for. Up to 0.2.3 the two shared one flag, and the old song
+could carry on under the new one, or end it. A `VoiceConnection` dropped
+without `leave()` leaves the call by itself.
+
+A bot allowed to hear holds the channel key where members encrypt with it, at
+every key version. Up to 0.2.3 it held it in slot 0 only, and decrypted
+nobody's sound at fifteen versions in sixteen.
+
+## Commands and what is checked
+
+Every command and every press is checked against its sender's signature, as
+channel messages and DMs are, and one that fails is dropped without a word.
+Up to 0.2.3 a command was taken on the server's word alone. A command that
+arrives while a handler is still running is read as soon as that handler
+returns, not at the next poll. A handler that panics is reported through
+`on_error`, and the bot goes on. `watch_channel` may be called from inside a
+handler. An edge function's refusal keeps its `code`, and
+`BotError::is_expired_session` says when signing in again will help.
 
 ## Documentation
 

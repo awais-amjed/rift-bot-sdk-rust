@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::body::{decode_body, encode_body};
-use crate::crypto::{conversation_context, signed_payload, verify_signature};
+use crate::crypto::{conversation_context, signed_payload};
 use crate::error::{BotError, Result};
 use crate::sealed::{derive_dm_key, open, seal};
 use crate::senders::SenderKeys;
@@ -146,17 +146,21 @@ impl DirectMessages {
         let Some(signature) = row.signature.as_deref() else {
             return Ok(None);
         };
-        let Some(sender_key) = self.senders.public_key_for(&row.sender_id).await? else {
-            return Ok(None);
-        };
         let context = conversation_context(&row.sender_id, &row.recipient_id);
         let payload = signed_payload(&context, row.key_version, &row.nonce, &row.ciphertext);
-        if !verify_signature(&payload, signature, &sender_key) {
+        if !self
+            .senders
+            .signed_by(&row.sender_id, &payload, signature)
+            .await?
+        {
             return Ok(None);
         }
-        let key = match self.key_for(&row.sender_id).await {
-            Ok(key) => key,
-            Err(_) => return Ok(None),
+        // A failed request is passed up, so the pass stops short of this row
+        // and reads it again; only a peer with no usable chat key leaves it
+        // out. Treated alike, one failed lookup between two that worked lost
+        // a DM for good, the cursor moving past it with the next.
+        let Some(key) = self.lookup_key(&row.sender_id).await? else {
+            return Ok(None);
         };
         Ok(
             open(&row.ciphertext, &row.nonce, &key).map(|plain| DirectMessage {
@@ -169,26 +173,34 @@ impl DirectMessages {
     }
 
     async fn key_for(&self, peer_id: &str) -> Result<[u8; 32]> {
+        self.lookup_key(peer_id).await?.ok_or_else(|| {
+            BotError::new(format!(
+                "{peer_id} has published no usable chat key, so there is no conversation to open"
+            ))
+        })
+    }
+
+    /// The conversation key with `peer_id`: `None` when they have published
+    /// no chat key or one that is not an X25519 key, an error when asking
+    /// failed.
+    async fn lookup_key(&self, peer_id: &str) -> Result<Option<[u8; 32]>> {
         if let Some(key) = self.keys.lock().unwrap().get(peer_id) {
-            return Ok(*key);
+            return Ok(Some(*key));
         }
         let rows: Vec<ChatKeyRow> = self
             .session
             .select(&format!("users?select=chat_public_key&id=eq.{peer_id}"))
             .await?;
-        let theirs = rows
+        let Some(key) = rows
             .into_iter()
             .next()
             .and_then(|r| r.chat_public_key)
-            .ok_or_else(|| {
-                BotError::new(format!(
-                    "{peer_id} has published no chat key, so there is no conversation to open"
-                ))
-            })?;
-        let key = derive_dm_key(self.session.chat_identity(), &theirs)
-            .ok_or_else(|| BotError::new(format!("{peer_id}'s chat key is not an X25519 key")))?;
+            .and_then(|theirs| derive_dm_key(self.session.chat_identity(), &theirs))
+        else {
+            return Ok(None);
+        };
         self.keys.lock().unwrap().insert(peer_id.to_string(), key);
-        Ok(key)
+        Ok(Some(key))
     }
 }
 
@@ -199,7 +211,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::crypto::{b64, random_bytes};
+    use crate::crypto::{b64, random_bytes, verify_signature};
     use crate::sealed::derive_chat_identity;
     use crate::test_server::{TestServer, member, merged, sealed};
 

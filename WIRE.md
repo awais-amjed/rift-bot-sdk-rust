@@ -167,6 +167,15 @@ where it was posted, as that redraw says. A server finds them with
 `channel_live_messages`, so a live panel is in the bar however far up the chat
 it was posted. The blocks are the same eight; nothing else changes.
 
+A live panel may also name the voice channel it plays to, as `"call"` with
+the channel's id (`{"v":1,"live":true,"call":"<voice channel id>","blocks":[…]}`).
+It is then the call's: anybody who can see that voice channel may read that
+row and press it, even from outside the channel it was posted in, and clients
+find it with `call_live_messages`. The server drops `call` from a panel that
+is not live, is for one member, or names anything but a voice channel on the
+same server that the bot could join. A bot names it on every redraw while it
+plays, as it does `live`; the last redraw drops both.
+
 Clients show **one live panel per bot**, its newest. A bot that was killed
 never cleared its last one, so on start it should redraw any panel it left
 live without the mark — it can read its own rows, `sender_id` itself and
@@ -330,13 +339,14 @@ nothing that opens them. Each entry:
 
 | Key | Holds |
 |---|---|
-| `id`, `kind`, `name`, `mime` | the file's id in the message, `image` / `audio` / `file`, its name and type |
+| `id`, `kind`, `name`, `mime` | the file's id in the message, `image` / `audio` / `video` / `file`, its name and type. A kind a reader does not know is a `file`, so a client from before `video` offers a video to save; and a `file` whose type is `video/…` is read as a `video`, which is how one went before |
 | `size` | the **plaintext** length in bytes |
 | `path` | the object in the server's attachment bucket; which folder a member may write is the server's rule (`API.md`), not the format's |
 | `key`, `nonce` | base64: a 32-byte key, random per file, and a 12-byte nonce — or a 7-byte prefix when `chunk` is set |
 | `chunk` | present only when the file is sealed a chunk at a time: the plaintext bytes per chunk |
 | `plain`, `sha256` | present only when the file was sent unencrypted: `true`, and the base64 SHA-256 of its bytes |
-| `w`, `h`, `dur` | optional: a picture's size, a recording's length in ms |
+| `w`, `h`, `dur` | optional: a picture's or video's size as shown (a video turned upright), a recording's or video's length in ms |
+| `poster` | optional, a video's only: its first picture, a JPEG made by the sender, as an entry of its own in this same shape, sealed and stored like any file. A reader shows it until the video is played, and fetches nothing of the video before then |
 
 **In one piece** (no `chunk`): the object is `AES-256-GCM(file, key, nonce)`
 with no associated data and the 16-byte tag after the ciphertext.

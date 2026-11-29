@@ -29,7 +29,7 @@ mod voice_live_test;
 mod voice_location;
 
 pub use bot::{Bot, BotMessage, DEFAULT_POLL, HandlerOutput, PanelOptions};
-pub use channel::{ChannelMessage, ChannelReader};
+pub use channel::{ChannelMessage, ChannelPage, ChannelReader};
 pub use dm::{DirectMessage, DirectMessages};
 pub use error::{BotError, Result};
 pub use invite::{Invite, parse_invite};

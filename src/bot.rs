@@ -4,9 +4,10 @@
 //! careful: `messages_select` will not return anything else, so a bug here
 //! cannot widen it, and neither can a bug in a bot.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use crate::error::{BotError, Result};
 use crate::image::image_info;
 use crate::panel::Block;
 use crate::realtime::{Heard, RealtimeListener, RealtimeOptions};
+use crate::senders::SenderKeys;
 use crate::session::BotSession;
 use crate::suggest::{
     SUGGEST_EVENT, SUGGESTIONS_EVENT, SuggestRequest, Suggestion, parse_suggest_request,
@@ -115,9 +117,15 @@ impl HandlerOutput for () {
     }
 }
 
-impl<E: std::fmt::Display + Send> HandlerOutput for std::result::Result<(), E> {
+impl<E: std::fmt::Display + Send + 'static> HandlerOutput for std::result::Result<(), E> {
+    /// A [`BotError`] arrives as it was, its status and code with it.
     fn into_error(self) -> Option<BotError> {
-        self.err().map(|e| BotError::new(e.to_string()))
+        self.err().map(|e| {
+            let any: &dyn std::any::Any = &e;
+            any.downcast_ref::<BotError>()
+                .cloned()
+                .unwrap_or_else(|| BotError::new(e.to_string()))
+        })
     }
 }
 
@@ -126,17 +134,88 @@ type Handler<T> = Arc<dyn Fn(T) -> BoxFuture<Option<BotError>> + Send + Sync>;
 type SuggestHandler = Arc<dyn Fn(SuggestRequest) -> BoxFuture<Vec<Suggestion>> + Send + Sync>;
 type ErrorHandler = Arc<dyn Fn(BotError) + Send + Sync>;
 
+/// A handler runs in a task of its own, so one that panics is reported like
+/// one that failed. Run inside the SDK's own tasks, a panic ended the poller,
+/// and from then on nothing was read but what Realtime rang.
 fn boxed<T, F, Fut>(handler: F) -> Handler<T>
 where
     F: Fn(T) -> Fut + Send + Sync + 'static,
     Fut: Future + Send + 'static,
-    Fut::Output: HandlerOutput,
+    Fut::Output: HandlerOutput + 'static,
 {
     Arc::new(move |value| {
         let fut = handler(value);
-        Box::pin(async move { fut.await.into_error() })
+        Box::pin(async move {
+            match tokio::spawn(fut).await {
+                Ok(output) => output.into_error(),
+                Err(e) => Some(BotError::new(format!(
+                    "a handler panicked: {}",
+                    panic_text(e)
+                ))),
+            }
+        })
     })
 }
+
+fn panic_text(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return error.to_string();
+    }
+    let panic = error.into_panic();
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".into())
+}
+
+/// How far behind its cursor a command or DM read looks again. Ids are taken
+/// when a row is inserted and seen when it commits, so 101 can be read before
+/// 100 commits; a cursor at 101 skipped 100 for good. Read in the clear for
+/// this bot alone, the rows in this stretch are few.
+const OVERLAP: i64 = 1000;
+
+/// A cursor that looks back [`OVERLAP`] ids and remembers what it handed on
+/// there, so nothing is delivered twice. Never behind where it started:
+/// what was there before `listen` is a backlog, not news.
+#[derive(Default)]
+struct Cursor {
+    start: i64,
+    after: i64,
+    delivered: BTreeSet<i64>,
+}
+
+impl Cursor {
+    fn starting_at(after: i64) -> Self {
+        Self {
+            start: after,
+            after,
+            delivered: BTreeSet::new(),
+        }
+    }
+
+    /// Where the next read starts.
+    fn floor(&self) -> i64 {
+        (self.after - OVERLAP).max(self.start)
+    }
+
+    /// Whether `id` is new: false for one delivered already, or one from
+    /// before the cursor started.
+    fn take(&mut self, id: i64) -> bool {
+        if id <= self.floor() || !self.delivered.insert(id) {
+            return false;
+        }
+        self.after = self.after.max(id);
+        let floor = self.floor();
+        self.delivered = self.delivered.split_off(&(floor + 1));
+        true
+    }
+}
+
+/// At most this many askers' suggestions are worked out at once. Who asks is
+/// the asking client's claim, and one member naming a fresh asker each time
+/// started a lookup for every one.
+const MAX_SUGGESTING: usize = 8;
 
 struct Watch {
     reader: ChannelReader,
@@ -150,8 +229,8 @@ struct Watch {
 /// advanced, and a button pressed once would count twice.
 #[derive(Default)]
 struct Cursors {
-    last_seen: i64,
-    last_dm: i64,
+    commands: Cursor,
+    dms: Cursor,
     watched: Vec<Watch>,
 }
 
@@ -171,6 +250,15 @@ struct Inner {
     poll: Duration,
     use_realtime: bool,
     cursors: tokio::sync::Mutex<Cursors>,
+    /// Set by a pass that found another running, for that one to run again
+    /// before it lets go: a row committed after its read would otherwise
+    /// wait for the next poll, half a minute.
+    again: AtomicBool,
+    /// Channels [`Bot::watch_channel`] added, taken up at the start of the
+    /// next pass. Not the cursors' lock, which a pass holds across its
+    /// handlers: a handler adding a watch waited on itself.
+    new_watches: Mutex<Vec<Watch>>,
+    senders: SenderKeys,
     running: Mutex<Running>,
     on_message: Mutex<Option<Handler<BotMessage>>>,
     on_dm: Mutex<Option<Handler<DirectMessage>>>,
@@ -198,7 +286,7 @@ pub const DEFAULT_POLL: Duration = Duration::from_secs(30);
 
 /// What the database rings on the bot's own topic when a member seals it a
 /// media key (self-host 088): `{channel_id, key_version}`, never the key.
-pub const VOICE_KEY_EVENT: &str = "voice_key";
+pub(crate) const VOICE_KEY_EVENT: &str = "voice_key";
 
 #[derive(Deserialize)]
 struct CommandRow {
@@ -206,6 +294,9 @@ struct CommandRow {
     channel_id: String,
     sender_id: String,
     ciphertext: Option<String>,
+    nonce: Option<String>,
+    key_version: Option<i64>,
+    signature: Option<String>,
     action_id: Option<String>,
     action_value: Option<String>,
     reply_to: Option<i64>,
@@ -230,10 +321,13 @@ impl Bot {
         Self {
             inner: Arc::new(Inner {
                 dms: DirectMessages::new(session.clone()),
+                senders: SenderKeys::new(session.clone()),
                 session,
                 poll,
                 use_realtime: realtime,
                 cursors: tokio::sync::Mutex::new(Cursors::default()),
+                again: AtomicBool::new(false),
+                new_watches: Mutex::new(Vec::new()),
                 running: Mutex::new(Running::default()),
                 on_message: Mutex::new(None),
                 on_dm: Mutex::new(None),
@@ -255,7 +349,8 @@ impl Bot {
         &self.inner.dms
     }
 
-    /// Answer direct messages too. Call before [`listen`](Self::listen).
+    /// Answer direct messages too. Best before [`listen`](Self::listen);
+    /// added after, it hears what arrives from then on.
     ///
     /// A DM to a bot is private from the *server* as well as from every member
     /// (BOTS.md §3): sealed to the two of you and nothing else can read it.
@@ -305,7 +400,8 @@ impl Bot {
     /// Returns the grant's `from_key_version`, or `None` when this bot was
     /// never granted this channel, which is worth checking: an ungranted bot
     /// polls forever and receives nothing, and that looks like a quiet channel.
-    /// Reading starts from now.
+    /// Reading starts from now. Safe from inside a handler (a `/watch`
+    /// command): the watch is taken up by the next pass.
     pub async fn watch_channel<F, Fut>(&self, channel_id: &str, handler: F) -> Result<Option<i64>>
     where
         F: Fn(ChannelMessage) -> Fut + Send + Sync + 'static,
@@ -320,7 +416,7 @@ impl Bot {
             return Ok(None);
         };
         let last_seen = reader.newest_id().await?;
-        self.inner.cursors.lock().await.watched.push(Watch {
+        self.inner.new_watches.lock().unwrap().push(Watch {
             reader,
             last_seen,
             handler: boxed(handler),
@@ -334,25 +430,38 @@ impl Bot {
     /// Starts from *now*: a bot restarting does not replay a backlog of
     /// commands people gave up on minutes ago. What arrives over Realtime is
     /// ids, so every read still goes through the same queries and policies.
+    ///
+    /// Everything that can fail is done before anything starts, so an error
+    /// here leaves nothing running. A second `listen` is refused.
     pub async fn listen<F, Fut>(&self, handler: F) -> Result<()>
     where
         F: Fn(BotMessage) -> Fut + Send + Sync + 'static,
         Fut: Future + Send + 'static,
-        Fut::Output: HandlerOutput,
+        Fut::Output: HandlerOutput + 'static,
     {
-        *self.inner.on_message.lock().unwrap() = Some(boxed(handler));
+        if !self.inner.running.lock().unwrap().tasks.is_empty() {
+            return Err(BotError::new("this bot is already listening"));
+        }
         let session = &self.inner.session;
         session.login().await?;
         // So members can seal this bot things: today, its media key for an
         // encrypted call.
         session.publish_chat_key().await?;
+        let newest_command = self.newest_command_id().await?;
+        // Read whether or not a DM handler is set yet, so one added later
+        // starts from here rather than from every DM the bot ever had.
+        let newest_dm = self.inner.dms.newest_id().await?;
+        let presence = if self.inner.use_realtime {
+            Some(self.presence_entry().await?)
+        } else {
+            None
+        };
         {
             let mut cursors = self.inner.cursors.lock().await;
-            cursors.last_seen = self.newest_command_id().await?;
-            if self.inner.on_dm.lock().unwrap().is_some() {
-                cursors.last_dm = self.inner.dms.newest_id().await?;
-            }
+            cursors.commands = Cursor::starting_at(newest_command);
+            cursors.dms = Cursor::starting_at(newest_dm);
         }
+        *self.inner.on_message.lock().unwrap() = Some(boxed(handler));
 
         let bot = self.clone();
         let poll = self.inner.poll;
@@ -384,9 +493,9 @@ impl Bot {
         });
         self.inner.running.lock().unwrap().tasks.push(renewer);
 
-        if self.inner.use_realtime {
+        if let Some(presence) = presence {
             self.start_realtime();
-            self.start_presence().await?;
+            self.start_presence(presence);
         }
         Ok(())
     }
@@ -403,8 +512,8 @@ impl Bot {
     ///
     /// [`listen`](Self::listen) does this itself five minutes before the
     /// session runs out, and the poll on a 401. Call it when one of *your*
-    /// calls gets one (the machine slept through the renewal) and retry the
-    /// call. `session().login()` alone would leave the sockets on the old
+    /// calls gets one, [`BotError::is_expired_session`] (the machine slept
+    /// through the renewal), and retry the call. `session().login()` alone would leave the sockets on the old
     /// token, and the server closes a topic whose token runs out.
     pub async fn renew_session(&self) -> Result<()> {
         self.inner.session.login().await?;
@@ -470,9 +579,9 @@ impl Bot {
         running.tasks.push(task);
     }
 
-    /// Be online: announce this bot on the server's presence topic, the entry
-    /// a member's app reads `userId` and `displayName` from.
-    async fn start_presence(&self) -> Result<()> {
+    /// What this bot announces on the server's presence topic: the entry a
+    /// member's app reads `userId` and `displayName` from.
+    async fn presence_entry(&self) -> Result<Value> {
         #[derive(Deserialize)]
         struct NameRow {
             display_name: Option<String>,
@@ -488,8 +597,12 @@ impl Bot {
             .next()
             .and_then(|r| r.display_name)
             .unwrap_or_default();
+        Ok(json!({ "userId": user_id, "displayName": display_name }))
+    }
+
+    /// Be online: announce `presence` on the server's presence topic.
+    fn start_presence(&self, presence: Value) {
         let topic = format!("presence:{}", self.inner.session.server_id());
-        let presence = json!({ "userId": user_id, "displayName": display_name });
         let (listener, mut heard) =
             RealtimeListener::start(self.realtime_options(topic, Some(presence)));
         let bot = self.clone();
@@ -503,7 +616,6 @@ impl Bot {
         let mut running = self.inner.running.lock().unwrap();
         running.presence = Some(listener);
         running.tasks.push(task);
-        Ok(())
     }
 
     fn realtime_options(&self, topic: String, presence: Option<Value>) -> RealtimeOptions {
@@ -548,6 +660,9 @@ impl Bot {
                 *waiting = Some(request);
                 return;
             }
+            if suggesting.len() >= MAX_SUGGESTING {
+                return; // The next keystroke asks again.
+            }
             suggesting.insert(request.from.clone(), None);
         }
         let bot = self.clone();
@@ -558,7 +673,18 @@ impl Bot {
         loop {
             let handler = self.inner.on_suggest.lock().unwrap().clone();
             if let Some(handler) = handler {
-                let items = handler(request.clone()).await;
+                // In a task of its own: a panic in it left this asker's entry
+                // behind, and they were never answered again.
+                let items = match tokio::spawn(handler(request.clone())).await {
+                    Ok(items) => items,
+                    Err(e) => {
+                        self.report(BotError::new(format!(
+                            "a suggestion handler panicked: {}",
+                            panic_text(e)
+                        )));
+                        Vec::new()
+                    }
+                };
                 let bot_id = self.inner.session.user_id().unwrap_or_default();
                 let payload = suggestions_payload(&request, &bot_id, &items);
                 let topic = format!("user:{}", request.from);
@@ -585,50 +711,166 @@ impl Bot {
         }
     }
 
-    /// One pass over everything this bot can hear. Skipped, not queued, while
-    /// another pass is running: that one reads the same rows.
+    /// One pass over everything this bot can hear.
+    ///
+    /// One at a time: a pass that finds another running asks that one to go
+    /// round again before it lets go, rather than reading the same rows
+    /// beside it. Skipped outright, a command that committed after the
+    /// running pass had read waited for the next poll, half a minute, however
+    /// soon its ring came.
     async fn drain(&self) {
-        let Ok(mut cursors) = self.inner.cursors.try_lock() else {
-            return;
-        };
-        let Err(error) = self.drain_with(&mut cursors).await else {
-            return;
-        };
-        drop(cursors);
-        // A session expires an hour after it is minted, and the only recovery
-        // needs no state: sign again with the key the seed derives. 401 and
-        // nothing else: a 403 is the database refusing on the merits, and an
-        // error with no status is this SDK's own. Sending those round the
-        // login path is how a bot that could not do what it was asked looked
-        // exactly like a bot nobody had asked.
-        if error.status == Some(401) {
-            if let Err(error) = self.renew_session().await {
-                self.report(error);
+        let mut renewed = false;
+        loop {
+            let mut cursors = match self.inner.cursors.try_lock() {
+                Ok(cursors) => cursors,
+                Err(_) => {
+                    self.inner.again.store(true, Ordering::SeqCst);
+                    // Asked again, in case the running pass let go between
+                    // the two: then nobody would have seen the flag.
+                    match self.inner.cursors.try_lock() {
+                        Ok(cursors) => cursors,
+                        Err(_) => return,
+                    }
+                }
+            };
+            self.inner.again.store(false, Ordering::SeqCst);
+            let errors = self.drain_with(&mut cursors).await;
+            drop(cursors);
+            // A session expires an hour after it is minted, and the only
+            // recovery needs no state: sign again with the key the seed
+            // derives, and go round once more for what the refusal held up.
+            // An expired session and nothing else: a 403 is the database
+            // refusing on the merits, and an error with no status is this
+            // SDK's own. Sending those round the login path is how a bot that
+            // could not do what it was asked looked exactly like a bot nobody
+            // had asked.
+            let mut expired = false;
+            for error in errors {
+                if error.is_expired_session() {
+                    expired = true;
+                } else {
+                    self.report(error);
+                }
             }
-            return;
+            if expired && !renewed {
+                renewed = true;
+                match self.renew_session().await {
+                    Ok(()) => continue,
+                    Err(error) => self.report(error),
+                }
+            }
+            if !self.inner.again.load(Ordering::SeqCst) {
+                return;
+            }
         }
-        self.report(error);
     }
 
-    async fn drain_with(&self, cursors: &mut Cursors) -> Result<()> {
+    /// Every source, each on its own: one that fails is reported, and the
+    /// others are still read.
+    async fn drain_with(&self, cursors: &mut Cursors) -> Vec<BotError> {
+        let mut errors = Vec::new();
+        if let Err(e) = self.drain_commands(&mut cursors.commands).await {
+            errors.push(e);
+        }
+
+        // The same pass, not a second timer: one cursor per source, but one
+        // drain, so a slow handler cannot let them overlap.
+        let dm_handler = self.inner.on_dm.lock().unwrap().clone();
+        if let Some(handler) = dm_handler {
+            match self.inner.dms.since(cursors.dms.floor()).await {
+                Ok(dms) => {
+                    for dm in dms {
+                        if !cursors.dms.take(dm.id) {
+                            continue;
+                        }
+                        if let Some(error) = handler(dm).await {
+                            self.report(error);
+                        }
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+
+        cursors
+            .watched
+            .append(&mut self.inner.new_watches.lock().unwrap());
+        for watch in &mut cursors.watched {
+            // Advanced by what was settled, not by the newest row: a read
+            // stops at a message whose key has not been sealed yet, and
+            // jumping past it would drop that stretch of conversation for
+            // good.
+            loop {
+                let page = match watch.reader.read_since(watch.last_seen).await {
+                    Ok(page) => page,
+                    Err(e) => {
+                        errors.push(e);
+                        break;
+                    }
+                };
+                for problem in watch.reader.take_problems() {
+                    self.report(BotError::new(problem));
+                }
+                watch.last_seen = page.read_to;
+                for message in page.messages {
+                    if let Some(error) = (watch.handler)(message).await {
+                        self.report(error);
+                    }
+                }
+                if !page.more {
+                    break;
+                }
+            }
+        }
+        errors
+    }
+
+    /// Commands and presses. Each is checked against its sender's signature,
+    /// as channel rows and DMs are: the one thing every bot acts on rested on
+    /// the server's insert policy alone, which a bot cannot see. One that
+    /// fails is dropped without a word, as the app drops one.
+    async fn drain_commands(&self, cursor: &mut Cursor) -> Result<()> {
         let me = self.inner.session.require_user_id()?;
         let rows: Vec<CommandRow> = self
             .inner
             .session
             .select(&format!(
-                "messages?select=id,channel_id,sender_id,ciphertext,action_id,action_value,reply_to\
-                 &to_bot=eq.{me}&id=gt.{}&order=id.asc",
-                cursors.last_seen
+                "messages?select=id,channel_id,sender_id,ciphertext,nonce,key_version,signature,\
+                 action_id,action_value,reply_to&to_bot=eq.{me}&id=gt.{}&order=id.asc",
+                cursor.floor()
             ))
             .await?;
         let handler = self.inner.on_message.lock().unwrap().clone();
         for row in rows {
-            cursors.last_seen = row.id;
+            if row.id <= cursor.floor() || cursor.delivered.contains(&row.id) {
+                continue;
+            }
+            let text = row.ciphertext.unwrap_or_default();
+            let payload = signed_payload(
+                &row.channel_id,
+                row.key_version.unwrap_or(0),
+                row.nonce.as_deref().unwrap_or(""),
+                &text,
+            );
+            let signed = match row.signature.as_deref() {
+                Some(signature) => {
+                    self.inner
+                        .senders
+                        .signed_by(&row.sender_id, &payload, signature)
+                        .await?
+                }
+                None => false,
+            };
+            // Settled either way: a forged row does not become genuine.
+            cursor.take(row.id);
+            if !signed {
+                continue;
+            }
             let message = BotMessage {
                 id: row.id,
                 channel_id: row.channel_id,
                 sender_id: row.sender_id,
-                text: row.ciphertext.unwrap_or_default(),
+                text,
                 action_id: row.action_id,
                 action_value: row.action_value,
                 panel_id: row.reply_to,
@@ -637,30 +879,6 @@ impl Bot {
                 && let Some(error) = handler(message).await
             {
                 self.report(error);
-            }
-        }
-
-        // The same pass, not a second timer: one cursor per source, but one
-        // drain, so a slow handler cannot let them overlap.
-        let dm_handler = self.inner.on_dm.lock().unwrap().clone();
-        if let Some(handler) = dm_handler {
-            for dm in self.inner.dms.since(cursors.last_dm).await? {
-                cursors.last_dm = dm.id;
-                if let Some(error) = handler(dm).await {
-                    self.report(error);
-                }
-            }
-        }
-
-        for watch in &mut cursors.watched {
-            // Advanced by what came back, not by the newest row: `since` stops
-            // at a message whose key has not been sealed yet, and jumping past
-            // it would drop that stretch of conversation for good.
-            for message in watch.reader.since(watch.last_seen).await? {
-                watch.last_seen = message.id;
-                if let Some(error) = (watch.handler)(message).await {
-                    self.report(error);
-                }
             }
         }
         Ok(())
@@ -780,21 +998,24 @@ impl Bot {
             .await
     }
 
+    /// Fails, with the code `not_found`, when the panel is gone (a
+    /// moderator deleted it) or is not this bot's: post a new one.
     async fn patch_panel(&self, panel_id: i64, blocks: Value) -> Result<()> {
         self.inner
             .session
-            .patch(
+            .patch_one(
                 &format!("messages?id=eq.{panel_id}"),
                 &json!({ "blocks": blocks }),
             )
             .await
     }
 
-    /// Take a panel away, for one whose job is done.
+    /// Take a panel away, for one whose job is done. Fails, with the code
+    /// `not_found`, when there was no such panel of this bot's.
     pub async fn delete_panel(&self, panel_id: i64) -> Result<()> {
         self.inner
             .session
-            .remove(&format!("messages?id=eq.{panel_id}"))
+            .remove_one(&format!("messages?id=eq.{panel_id}"))
             .await
     }
 
@@ -910,11 +1131,9 @@ impl Bot {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::*;
-    use crate::crypto::verify_signature;
-    use crate::test_server::TestServer;
+    use crate::crypto::{ServerIdentity, verify_signature};
+    use crate::test_server::{TestServer, member};
 
     fn message(text: &str) -> BotMessage {
         BotMessage {
@@ -1050,26 +1269,228 @@ mod tests {
         }
     }
 
-    /// One pass at a time, and each command once: a press counted twice is a
-    /// wrong answer, not a duplicate.
-    #[tokio::test]
-    async fn each_command_is_delivered_once_in_order() {
-        let rows = json!([
-            { "id": 5, "channel_id": "c", "sender_id": "m", "ciphertext": "/a",
-              "action_id": null, "action_value": null, "reply_to": null },
-            { "id": 6, "channel_id": "c", "sender_id": "m", "ciphertext": null,
-              "action_id": "skip", "action_value": null, "reply_to": 3 },
-        ]);
-        let server = TestServer::start(move |req| {
-            // Only rows past the cursor, as PostgREST would.
+    /// A member's command row, signed the way the app signs one: over the
+    /// text in the clear, at version 0 with no nonce.
+    fn command_row(id: i64, signer: &ServerIdentity, text: &str, action: Option<&str>) -> Value {
+        json!({
+            "id": id, "channel_id": "c", "sender_id": "m", "ciphertext": text,
+            "nonce": "", "key_version": 0,
+            "signature": signer.sign(&signed_payload("c", 0, "", text)),
+            "action_id": action, "action_value": null,
+            "reply_to": action.map(|_| 3),
+        })
+    }
+
+    /// A server holding `rows` for this bot, answering as PostgREST would:
+    /// only rows past the cursor, and the member's signing key.
+    async fn command_server(rows: Arc<Mutex<Vec<Value>>>, signer: &ServerIdentity) -> TestServer {
+        let public = b64(&signer.public_key);
+        TestServer::start(move |req| {
+            if req.path.contains("/users?") {
+                return (200, json!([{ "public_key": public }]));
+            }
             let after: i64 = req
                 .path
                 .split("id=gt.")
                 .nth(1)
                 .and_then(|s| s.split('&').next()?.parse().ok())
                 .unwrap_or(0);
+            let mut fresh: Vec<Value> = rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r["id"].as_i64().unwrap() > after)
+                .cloned()
+                .collect();
+            fresh.sort_by_key(|r| r["id"].as_i64());
+            (200, Value::Array(fresh))
+        })
+        .await
+    }
+
+    fn recording(bot: &Bot) -> Arc<Mutex<Vec<BotMessage>>> {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        *bot.inner.on_message.lock().unwrap() = Some(boxed(move |m: BotMessage| {
+            g.lock().unwrap().push(m);
+            async {}
+        }));
+        got
+    }
+
+    /// One pass at a time, and each command once: a press counted twice is a
+    /// wrong answer, not a duplicate.
+    #[tokio::test]
+    async fn each_command_is_delivered_once_in_order() {
+        let signer = member();
+        let rows = Arc::new(Mutex::new(vec![
+            command_row(5, &signer, "/a", None),
+            command_row(6, &signer, "skip", Some("skip")),
+        ]));
+        let server = command_server(rows, &signer).await;
+        let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
+        let got = recording(&bot);
+
+        tokio::join!(bot.drain(), bot.drain());
+        bot.drain().await;
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].command(), "a");
+        assert!(got[1].is_action());
+        assert_eq!(got[1].panel_id, Some(3));
+    }
+
+    /// A command is attributed to its sender, so one the sender did not sign
+    /// is dropped, as the app drops one: the server's word is not enough.
+    #[tokio::test]
+    async fn a_command_its_sender_did_not_sign_is_dropped() {
+        let signer = member();
+        let mut forged = command_row(5, &member(), "/ban everyone", None);
+        forged["sender_id"] = json!("m");
+        let mut unsigned = command_row(6, &signer, "/ban everyone", None);
+        unsigned["signature"] = Value::Null;
+        let rows = Arc::new(Mutex::new(vec![
+            forged,
+            unsigned,
+            command_row(7, &signer, "/hello", None),
+        ]));
+        let server = command_server(rows, &signer).await;
+        let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
+        let got = recording(&bot);
+        bot.drain().await;
+        let got = got.lock().unwrap();
+        assert_eq!(got.iter().map(|m| m.id).collect::<Vec<_>>(), [7]);
+    }
+
+    /// Ids are taken at insert and seen at commit: 11 can be read before 10
+    /// commits. Read again behind the cursor, 10 is delivered once it lands,
+    /// and 11 is not delivered twice.
+    #[tokio::test]
+    async fn a_row_that_commits_late_is_still_delivered() {
+        let signer = member();
+        let rows = Arc::new(Mutex::new(vec![command_row(11, &signer, "/b", None)]));
+        let server = command_server(rows.clone(), &signer).await;
+        let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
+        bot.inner.cursors.lock().await.commands = Cursor::starting_at(5);
+        let got = recording(&bot);
+        bot.drain().await;
+        rows.lock()
+            .unwrap()
+            .push(command_row(10, &signer, "/a", None));
+        bot.drain().await;
+        let ids: Vec<i64> = got.lock().unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [11, 10]);
+    }
+
+    /// What was there before `listen` is a backlog, not news, however near.
+    #[tokio::test]
+    async fn nothing_from_before_the_start_is_delivered() {
+        let signer = member();
+        let rows = Arc::new(Mutex::new(vec![
+            command_row(4, &signer, "/old", None),
+            command_row(6, &signer, "/new", None),
+        ]));
+        let server = command_server(rows, &signer).await;
+        let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
+        bot.inner.cursors.lock().await.commands = Cursor::starting_at(5);
+        let got = recording(&bot);
+        bot.drain().await;
+        let ids: Vec<i64> = got.lock().unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [6]);
+    }
+
+    /// A ring that lands while a handler runs, for a row the running pass
+    /// read too early to see: that pass goes round again rather than leaving
+    /// the row for the next poll.
+    #[tokio::test]
+    async fn a_ring_during_a_pass_is_not_lost() {
+        let signer = Arc::new(member());
+        let rows = Arc::new(Mutex::new(vec![command_row(5, &signer, "/play", None)]));
+        let server = command_server(rows.clone(), &signer).await;
+        let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (g, b, r, k) = (got.clone(), bot.clone(), rows.clone(), signer.clone());
+        *bot.inner.on_message.lock().unwrap() = Some(boxed(move |m: BotMessage| {
+            g.lock().unwrap().push(m.id);
+            let (b, r, k) = (b.clone(), r.clone(), k.clone());
+            async move {
+                if m.id == 5 {
+                    // Somebody presses Stop while /play is still joining.
+                    r.lock().unwrap().push(command_row(6, &k, "/stop", None));
+                    b.drain().await;
+                }
+            }
+        }));
+        bot.drain().await;
+        assert_eq!(*got.lock().unwrap(), [5, 6]);
+    }
+
+    /// A handler that panics is reported, and the bot goes on reading.
+    #[tokio::test]
+    async fn a_panicking_handler_is_reported_and_the_rest_delivered() {
+        let signer = member();
+        let rows = Arc::new(Mutex::new(vec![
+            command_row(5, &signer, "/boom", None),
+            command_row(6, &signer, "/fine", None),
+        ]));
+        let server = command_server(rows, &signer).await;
+        let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let e = errors.clone();
+        bot.on_error(move |error| e.lock().unwrap().push(error.message));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        *bot.inner.on_message.lock().unwrap() = Some(boxed(move |m: BotMessage| {
+            let g = g.clone();
+            async move {
+                if m.command() == "boom" {
+                    panic!("the handler fell over");
+                }
+                g.lock().unwrap().push(m.id);
+            }
+        }));
+        bot.drain().await;
+        assert_eq!(*got.lock().unwrap(), [6]);
+        let errors = errors.lock().unwrap();
+        assert!(errors[0].contains("the handler fell over"), "{errors:?}");
+    }
+
+    /// A `BotError` a handler returns keeps its status and code on the way
+    /// to `on_error`.
+    #[test]
+    fn a_handlers_bot_error_arrives_as_it_was() {
+        let error = BotError::with_status("refused", 403).with_code(Some("not_authorized".into()));
+        let out: std::result::Result<(), BotError> = Err(error);
+        let reported = out.into_error().unwrap();
+        assert_eq!(reported.status, Some(403));
+        assert_eq!(reported.code.as_deref(), Some("not_authorized"));
+    }
+
+    /// `/watch` from inside a handler: the pass holds the cursors while its
+    /// handler runs, and a watch that took them waited on itself for good.
+    #[tokio::test]
+    async fn a_watch_added_from_a_handler_does_not_deadlock() {
+        let signer = member();
+        let rows = Arc::new(Mutex::new(vec![command_row(5, &signer, "/watch", None)]));
+        let public = b64(&signer.public_key);
+        let server = TestServer::start(move |req| {
+            let path = req.path.as_str();
+            if path.contains("/bot_channel_keys?") {
+                return (200, json!([{ "from_key_version": 1 }]));
+            }
+            if path.contains("/rpc/channel_messages") || path.contains("channel_id=eq.") {
+                return (200, json!([]));
+            }
+            if path.contains("/users?") {
+                return (200, json!([{ "public_key": public }]));
+            }
+            let after: i64 = path
+                .split("id=gt.")
+                .nth(1)
+                .and_then(|s| s.split('&').next()?.parse().ok())
+                .unwrap_or(0);
             let fresh: Vec<Value> = rows
-                .as_array()
+                .lock()
                 .unwrap()
                 .iter()
                 .filter(|r| r["id"].as_i64().unwrap() > after)
@@ -1079,22 +1500,30 @@ mod tests {
         })
         .await;
         let bot = Bot::with_options(server.session("bot"), Duration::from_secs(3600), false);
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (g, c) = (got.clone(), calls.clone());
-        *bot.inner.on_message.lock().unwrap() = Some(boxed(move |m: BotMessage| {
-            g.lock().unwrap().push(m);
-            c.fetch_add(1, Ordering::Relaxed);
-            async {}
+        let b = bot.clone();
+        *bot.inner.on_message.lock().unwrap() = Some(boxed(move |_m: BotMessage| {
+            let b = b.clone();
+            async move {
+                b.watch_channel("w", |_m: ChannelMessage| async {})
+                    .await
+                    .map(drop)
+            }
         }));
-
-        tokio::join!(bot.drain(), bot.drain());
+        tokio::time::timeout(Duration::from_secs(5), bot.drain())
+            .await
+            .expect("the pass finished");
         bot.drain().await;
-        let got = got.lock().unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(got[0].command(), "a");
-        assert!(got[1].is_action());
-        assert_eq!(got[1].panel_id, Some(3));
+        assert_eq!(bot.inner.cursors.lock().await.watched.len(), 1);
+    }
+
+    #[test]
+    fn a_cursor_forgets_what_falls_behind_its_overlap() {
+        let mut cursor = Cursor::starting_at(0);
+        assert!(cursor.take(10));
+        assert!(!cursor.take(10));
+        assert!(cursor.take(5_000));
+        assert!(!cursor.take(10), "behind the overlap now");
+        assert_eq!(cursor.delivered.len(), 1);
     }
 
     /// A refusal on its merits is reported, never swallowed by signing in

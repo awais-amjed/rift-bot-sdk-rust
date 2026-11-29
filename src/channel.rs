@@ -10,14 +10,14 @@
 //! (`from_key_version`); revoking rotates the key and stops the reading in the
 //! same statement; and the channel says so where everybody can see it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::body::decode_body;
-use crate::crypto::{signed_payload, verify_signature};
+use crate::crypto::signed_payload;
 use crate::error::Result;
 use crate::sealed::{Wrapped, open, unwrap_key};
 use crate::senders::SenderKeys;
@@ -28,6 +28,22 @@ use crate::session::BotSession;
 /// bot still picks up the seal within a human moment of a member opening the
 /// channel.
 const KEY_REFETCH: Duration = Duration::from_secs(30);
+
+/// The most rows one read asks for. A stall used to download every row since
+/// it, every pass, with no ceiling.
+const PAGE: usize = 200;
+
+/// One read of a channel, from [`ChannelReader::read_since`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelPage {
+    /// What opened, oldest first.
+    pub messages: Vec<ChannelMessage>,
+    /// The last id this read settled, delivered or skipped for good: where
+    /// the next read starts. Rows after it wait for a key.
+    pub read_to: i64,
+    /// Whether more rows may be waiting past this page.
+    pub more: bool,
+}
 
 /// One channel message, opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +90,23 @@ struct Keys {
     /// Channel keys by version, unwrapped once. A rotation adds one; none is
     /// replaced, because scrollback under the old version stays readable.
     by_version: HashMap<i64, Vec<u8>>,
+    /// Versions whose row is there and does not open: sealed to a chat key
+    /// this bot no longer has, or garbage. Waiting cannot change those, so
+    /// their rows are skipped; waited for, any member could stall a
+    /// moderation bot for good by sealing it nonsense.
+    unopenable: HashSet<i64>,
+    /// What went wrong that nobody has been told yet.
+    problems: Vec<String>,
     loaded_at: Option<Instant>,
+}
+
+/// What this bot holds for one key version.
+enum Held {
+    Key(Vec<u8>),
+    /// No row yet: the next member to open the channel seals one.
+    NotYet,
+    /// A row that does not open.
+    Unopenable,
 }
 
 pub struct ChannelReader {
@@ -92,6 +124,8 @@ impl ChannelReader {
             channel_id: channel_id.to_string(),
             keys: Mutex::new(Keys {
                 by_version: HashMap::new(),
+                unopenable: HashSet::new(),
+                problems: Vec::new(),
                 loaded_at: None,
             }),
         }
@@ -122,11 +156,27 @@ impl ChannelReader {
     /// messages share one sequence, so `order=id.desc&limit=1` on the table
     /// walks everything said anywhere since this channel last spoke. The RPC
     /// takes it off the channel's own index.
+    ///
+    /// Before self-host 1.9.1 the RPC picked its row without the caller's
+    /// visibility and then dropped it under the policy, so a newest row this
+    /// bot may not see (a webhook post, a press, somebody's private reply)
+    /// answered nothing. Starting from 0 then handed the handler the whole
+    /// backlog as new; the table is asked instead.
     pub async fn newest_id(&self) -> Result<i64> {
         let rows: Vec<IdRow> = self
             .session
             .select(&format!(
                 "rpc/channel_messages?p_channel={}&p_limit=1&select=id",
+                self.channel_id
+            ))
+            .await?;
+        if let Some(row) = rows.first() {
+            return Ok(row.id);
+        }
+        let rows: Vec<IdRow> = self
+            .session
+            .select(&format!(
+                "messages?select=id&channel_id=eq.{}&order=id.desc&limit=1",
                 self.channel_id
             ))
             .await?;
@@ -142,36 +192,68 @@ impl ChannelReader {
     /// of conversation for good. A row unopenable for any other reason
     /// (unsigned, wrongly signed, never sealed) is skipped: waiting cannot
     /// change it.
+    /// A version whose row is there and does not open is not waited for:
+    /// its rows are skipped, and the bot told through
+    /// [`Bot::on_error`](crate::Bot::on_error).
+    ///
+    /// One page of [`read_since`](Self::read_since); this is its messages.
     pub async fn since(&self, after_id: i64) -> Result<Vec<ChannelMessage>> {
+        Ok(self.read_since(after_id).await?.messages)
+    }
+
+    /// [`since`](Self::since), one page at a time, saying where the next
+    /// read starts.
+    pub async fn read_since(&self, after_id: i64) -> Result<ChannelPage> {
         let rows: Vec<MessageRow> = self
             .session
             .select(&format!(
                 "messages?select=id,channel_id,sender_id,ciphertext,nonce,signature,key_version,created_at\
-                 &channel_id=eq.{}&id=gt.{after_id}&order=id.asc",
+                 &channel_id=eq.{}&id=gt.{after_id}&order=id.asc&limit={PAGE}",
                 self.channel_id
             ))
             .await?;
-        let mut out = Vec::new();
+        let full = rows.len() >= PAGE;
+        let mut page = ChannelPage {
+            read_to: after_id,
+            more: full,
+            ..ChannelPage::default()
+        };
         for row in rows {
+            let id = row.id;
             // A row with no sender is a webhook post or a system notice:
             // neither sealed nor signed, and withheld by the policy anyway.
-            let Some(sender_id) = row.sender_id.clone() else {
-                continue;
-            };
-            let Some(signature) = row.signature.clone() else {
+            let (Some(sender_id), Some(signature)) = (row.sender_id.clone(), row.signature.clone())
+            else {
+                page.read_to = id;
                 continue;
             };
             if row.key_version < 1 {
+                page.read_to = id;
                 continue;
             }
-            let Some(key) = self.key_for(row.key_version).await? else {
-                break;
+            let key = match self.key_for(row.key_version).await? {
+                Held::Key(key) => key,
+                Held::Unopenable => {
+                    page.read_to = id;
+                    continue;
+                }
+                Held::NotYet => {
+                    page.more = false;
+                    break;
+                }
             };
             if let Some(message) = self.open_row(row, &sender_id, &signature, &key).await? {
-                out.push(message);
+                page.messages.push(message);
             }
+            page.read_to = id;
         }
-        Ok(out)
+        Ok(page)
+    }
+
+    /// What went wrong reading this channel since last asked, for the bot
+    /// to report.
+    pub(crate) fn take_problems(&self) -> Vec<String> {
+        std::mem::take(&mut self.keys.lock().unwrap().problems)
     }
 
     async fn open_row(
@@ -187,10 +269,11 @@ impl ChannelReader {
             &row.nonce,
             &row.ciphertext,
         );
-        let Some(sender_key) = self.senders.public_key_for(sender_id).await? else {
-            return Ok(None);
-        };
-        if !verify_signature(&payload, signature, &sender_key) {
+        if !self
+            .senders
+            .signed_by(sender_id, &payload, signature)
+            .await?
+        {
             return Ok(None);
         }
         Ok(
@@ -208,18 +291,23 @@ impl ChannelReader {
     /// The channel key for one version. A miss refetches the keyring, but no
     /// more than once every [`KEY_REFETCH`]: the seal arrives whenever the next
     /// member opens the channel, which may be hours.
-    async fn key_for(&self, version: i64) -> Result<Option<Vec<u8>>> {
+    async fn key_for(&self, version: i64) -> Result<Held> {
+        let held = |keys: &Keys| match keys.by_version.get(&version) {
+            Some(key) => Some(Held::Key(key.clone())),
+            None if keys.unopenable.contains(&version) => Some(Held::Unopenable),
+            None => None,
+        };
         {
             let keys = self.keys.lock().unwrap();
-            if let Some(key) = keys.by_version.get(&version) {
-                return Ok(Some(key.clone()));
+            if let Some(held) = held(&keys) {
+                return Ok(held);
             }
             if keys.loaded_at.is_some_and(|at| at.elapsed() < KEY_REFETCH) {
-                return Ok(None);
+                return Ok(Held::NotYet);
             }
         }
         self.load_keys().await?;
-        Ok(self.keys.lock().unwrap().by_version.get(&version).cloned())
+        Ok(held(&self.keys.lock().unwrap()).unwrap_or(Held::NotYet))
     }
 
     async fn load_keys(&self) -> Result<()> {
@@ -235,13 +323,26 @@ impl ChannelReader {
             .await?;
         let mut keys = self.keys.lock().unwrap();
         for row in rows {
-            if keys.by_version.contains_key(&row.key_version) {
+            let version = row.key_version;
+            if keys.by_version.contains_key(&version) {
                 continue;
             }
-            // Sealed to a chat key this bot no longer has: that version stays
-            // unreadable rather than taking the whole channel down.
-            if let Some(key) = unwrap_key(self.session.chat_identity(), &row.wrapped) {
-                keys.by_version.insert(row.key_version, key);
+            match unwrap_key(self.session.chat_identity(), &row.wrapped) {
+                Some(key) => {
+                    keys.unopenable.remove(&version);
+                    keys.by_version.insert(version, key);
+                }
+                // Sealed to a chat key this bot no longer has, or nonsense:
+                // that version's rows are skipped rather than waited on.
+                None => {
+                    if keys.unopenable.insert(version) {
+                        keys.problems.push(format!(
+                            "channel {}: the key sealed for this bot at version {version} \
+                             does not open; its messages are skipped",
+                            self.channel_id
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -381,6 +482,35 @@ mod tests {
         );
         f.row(13, sealed(CHANNEL, "still reading", &key, 2, &author));
         assert_eq!(Fixture::ids(&f.reader.since(0).await.unwrap()), [13]);
+    }
+
+    /// A row that does not open is not a key on its way: waited for, any
+    /// member who sealed this bot nonsense stalled the channel for good.
+    #[tokio::test]
+    async fn a_key_that_does_not_open_is_skipped_and_said() {
+        let author = member();
+        let f = fixture(author.public_key).await;
+        let two = random_bytes::<32>();
+        let three = random_bytes::<32>();
+        f.grant(2, &two);
+        let mut garbage = merged(
+            json!({ "key_version": 3 }),
+            wrap_for(&member().public_key, &three),
+        );
+        garbage["key_version"] = json!(3);
+        f.keyring.lock().unwrap().push(garbage);
+        f.row(9, sealed(CHANNEL, "before", &two, 2, &author));
+        f.row(
+            10,
+            sealed(CHANNEL, "sealed to nonsense", &three, 3, &author),
+        );
+        f.row(11, sealed(CHANNEL, "after", &two, 2, &author));
+        let page = f.reader.read_since(0).await.unwrap();
+        assert_eq!(Fixture::ids(&page.messages), [9, 11]);
+        assert_eq!(page.read_to, 11);
+        let problems = f.reader.take_problems();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("version 3"));
     }
 
     #[tokio::test]

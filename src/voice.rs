@@ -18,7 +18,7 @@
 //! says a two-channel track is stereo. Without that, every bot is mono.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,12 @@ const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS as usize * 2;
 /// How many key slots LiveKit's ring holds; a member's key goes in
 /// `version % KEY_RING_SIZE` (WIRE.md §6).
 pub const KEY_RING_SIZE: u32 = 16;
+
+/// The slot members encrypt their own frames in at a key version, which is
+/// where a bot allowed to hear must hold the channel key to read them.
+fn member_key_index(version: i64) -> i32 {
+    version.rem_euclid(i64::from(KEY_RING_SIZE)) as i32
+}
 
 /// The ring slot a bot's media always occupies, whatever its key's version.
 /// Members read a bot's key from here (WIRE.md §6, `livekit_e2ee.dart`).
@@ -107,16 +113,43 @@ pub enum Quality {
 }
 
 /// A bot in one call.
+///
+/// Dropped without [`leave`](Self::leave), it leaves all the same, a moment
+/// later on the runtime it was dropped in: the room's own tasks would
+/// otherwise keep the bot in the call, drawn there for every member.
 pub struct VoiceConnection {
     channel_id: String,
     can_hear: bool,
-    room: Room,
-    playing: Arc<AtomicBool>,
-    source: std::sync::Mutex<Option<NativeAudioSource>>,
+    room: Arc<Room>,
+    /// Moved on by every [`stop`](Self::stop). A play ends when it moves past
+    /// the one it started under, so a stop reaches the play it was meant for
+    /// and never the one started after it.
+    stops: watch::Sender<u64>,
+    /// Held by the play that is running, and the stop count it started at.
+    busy: tokio::sync::Mutex<()>,
+    running: Mutex<Option<u64>>,
+    /// The newest published output, by its own number, so one closing does
+    /// not empty the slot a newer one took.
+    source: Mutex<Option<(u64, NativeAudioSource)>>,
+    outputs: AtomicU64,
     closed: watch::Receiver<bool>,
     /// Settles once members have been told this bot left; `None` for a
     /// connection made without a session, which tells nobody.
     said_left: Option<watch::Receiver<bool>>,
+}
+
+impl Drop for VoiceConnection {
+    fn drop(&mut self) {
+        if !self.connected() {
+            return;
+        }
+        let room = self.room.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = room.close().await;
+            });
+        }
+    }
 }
 
 impl VoiceConnection {
@@ -135,6 +168,22 @@ impl VoiceConnection {
     /// The room, for anything this module does not wrap.
     pub fn room(&self) -> &Room {
         &self.room
+    }
+
+    /// How a listening bot's ring is filled, for the test that holds it to
+    /// the slot members encrypt in.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, key: &[u8], version: i64, is_channel_key: bool) {
+        if let Some(provider) = self.room.e2ee_manager().key_provider() {
+            hold_media_key(
+                &provider,
+                &MediaKey {
+                    version,
+                    key: key.to_vec(),
+                    is_channel_key,
+                },
+            );
+        }
     }
 
     /// Whether the bot is still in the room.
@@ -156,8 +205,9 @@ impl VoiceConnection {
         let _ = closed.wait_for(|c| *c).await;
     }
 
+    /// Whether a [`play`](Self::play) is running that has not been stopped.
     pub fn playing(&self) -> bool {
-        self.playing.load(Ordering::SeqCst)
+        *self.running.lock().unwrap() == Some(*self.stops.borrow())
     }
 
     /// Publish 16-bit little-endian PCM at 48 kHz stereo, interleaved, and
@@ -167,43 +217,82 @@ impl VoiceConnection {
     /// which turns "a URL" into something publishable without this crate
     /// having an opinion about codecs. Each call publishes a track and takes
     /// it down at the end.
+    ///
+    /// One at a time: a second `play` while one runs is refused. After a
+    /// [`stop`](Self::stop) it waits for the stopped one to take its track
+    /// down, which is a moment, so `stop()` then `play(next)` is a skip.
     pub async fn play(&self, pcm: impl AsyncRead + Unpin, quality: Quality) -> Result<()> {
         if !self.connected() {
             return Err(BotError::new("this connection has left its room"));
         }
-        if self.playing.swap(true, Ordering::SeqCst) {
-            return Err(BotError::new("already playing on this connection"));
+        let started_at = *self.stops.borrow();
+        let busy = match self.busy.try_lock() {
+            Ok(busy) => busy,
+            Err(_) if self.playing() => {
+                return Err(BotError::new("already playing on this connection"));
+            }
+            // A stopped play on its way out.
+            Err(_) => tokio::select! {
+                busy = self.busy.lock() => busy,
+                _ = self.closed() => {
+                    return Err(BotError::new("this connection has left its room"));
+                }
+            },
+        };
+        if *self.stops.borrow() != started_at {
+            return Ok(()); // Stopped before it began.
         }
-        let result = self.feed(pcm, quality).await;
-        self.playing.store(false, Ordering::SeqCst);
+        *self.running.lock().unwrap() = Some(started_at);
+        let result = self.feed(pcm, quality, started_at).await;
+        *self.running.lock().unwrap() = None;
+        drop(busy);
         result
     }
 
-    async fn feed(&self, mut pcm: impl AsyncRead + Unpin, quality: Quality) -> Result<()> {
+    async fn feed(
+        &self,
+        mut pcm: impl AsyncRead + Unpin,
+        quality: Quality,
+        started_at: u64,
+    ) -> Result<()> {
         let output = self.publish(quality).await?;
+        let mut stops = self.stops.subscribe();
+        let mut closed = self.closed.clone();
         let mut frames = FrameCutter::default();
         let mut chunk = vec![0u8; 64 * 1024];
-        let fed = loop {
-            if !self.playing() || !self.connected() {
-                break Ok(());
-            }
-            let n = match pcm.read(&mut chunk).await {
-                Ok(0) => break Ok(()),
-                Ok(n) => n,
-                Err(e) => break Err(BotError::new(format!("reading the sound: {e}"))),
+        // Every wait is against the stop and the room closing, a stalled
+        // source included: a stop that only took effect at the next byte left
+        // the track up for as long as the source stalled.
+        let fed = 'feed: loop {
+            let n = tokio::select! {
+                biased;
+                _ = stops.wait_for(|s| *s != started_at) => break Ok(()),
+                _ = closed.wait_for(|c| *c) => break Ok(()),
+                read = pcm.read(&mut chunk) => match read {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => n,
+                    Err(e) => break Err(BotError::new(format!("reading the sound: {e}"))),
+                },
             };
             for samples in frames.push(&chunk[..n]) {
-                if !self.playing() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = stops.wait_for(|s| *s != started_at) => break 'feed Ok(()),
+                    _ = closed.wait_for(|c| *c) => break 'feed Ok(()),
+                    () = output.write(&samples) => {}
                 }
-                output.write(&samples).await;
             }
         };
-        if self.playing() && self.connected() {
-            output.finish().await;
-        } else {
-            output.close().await;
+        let stopped = *self.stops.borrow() != started_at;
+        if !stopped && self.connected() {
+            // What is queued plays out, unless a stop comes meanwhile.
+            tokio::select! {
+                _ = stops.wait_for(|s| *s != started_at) => output.clear(),
+                _ = closed.wait_for(|c| *c) => {}
+                () = tokio::time::sleep(Duration::from_millis(QUEUE_MS as u64)) => {}
+            }
         }
+        output.close().await;
         fed
     }
 
@@ -241,9 +330,11 @@ impl VoiceConnection {
             .publish_track(LocalTrack::Audio(track), options)
             .await
             .map_err(|e| BotError::new(format!("could not publish: {e}")))?;
-        *self.source.lock().unwrap() = Some(source.clone());
+        let id = self.outputs.fetch_add(1, Ordering::Relaxed);
+        *self.source.lock().unwrap() = Some((id, source.clone()));
         Ok(AudioOutput {
             voice: self,
+            id,
             source,
             sid: publication.sid(),
         })
@@ -253,8 +344,8 @@ impl VoiceConnection {
     /// stream is left to whoever owns it. An [`AudioOutput`]'s queue is
     /// emptied too.
     pub fn stop(&self) {
-        self.playing.store(false, Ordering::SeqCst);
-        if let Some(source) = self.source.lock().unwrap().as_ref() {
+        self.stops.send_modify(|s| *s += 1);
+        if let Some((_, source)) = self.source.lock().unwrap().as_ref() {
             source.clear_buffer();
         }
     }
@@ -313,6 +404,7 @@ impl VoiceConnection {
 /// leaves.
 pub struct AudioOutput<'a> {
     voice: &'a VoiceConnection,
+    id: u64,
     source: NativeAudioSource,
     sid: TrackSid,
 }
@@ -348,7 +440,12 @@ impl AudioOutput<'_> {
 
     /// Take the track down now.
     pub async fn close(self) {
-        self.voice.source.lock().unwrap().take();
+        {
+            let mut slot = self.voice.source.lock().unwrap();
+            if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                slot.take();
+            }
+        }
         if self.voice.connected() {
             let _ = self
                 .voice
@@ -406,10 +503,11 @@ pub(crate) async fn join_voice_following(
     };
     let mut voice = connect(channel_id, &url, token, &key.key).await?;
     if let Some(provider) = voice.room.e2ee_manager().key_provider() {
+        hold_media_key(&provider, &key);
         tokio::spawn(follow_media_key(
             session.clone(),
             channel_id.to_string(),
-            key.version,
+            key,
             provider,
             voice.closed.clone(),
             key_rings,
@@ -454,19 +552,16 @@ pub(crate) async fn connect(
         .await
         .map_err(|e| BotError::new(format!("could not join the call: {e}")))?;
     let (closed_tx, closed) = watch::channel(false);
-    let playing = Arc::new(AtomicBool::new(false));
-    watch_room(
-        room.e2ee_manager().clone(),
-        events,
-        closed_tx,
-        playing.clone(),
-    );
+    watch_room(room.e2ee_manager().clone(), events, closed_tx);
     Ok(VoiceConnection {
         channel_id: channel_id.to_string(),
         can_hear: grant_allows_subscribe(token),
-        room,
-        playing,
-        source: std::sync::Mutex::new(None),
+        room: Arc::new(room),
+        stops: watch::channel(0).0,
+        busy: tokio::sync::Mutex::new(()),
+        running: Mutex::new(None),
+        source: Mutex::new(None),
+        outputs: AtomicU64::new(0),
         closed,
         said_left: None,
     })
@@ -482,7 +577,6 @@ fn watch_room(
     e2ee: E2eeManager,
     mut events: tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
     closed: watch::Sender<bool>,
-    playing: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
@@ -496,9 +590,8 @@ fn watch_room(
                 _ => {}
             }
         }
-        // Ends a running play at its next frame, rather than leaving it to
-        // fail on a room that is gone.
-        playing.store(false, Ordering::SeqCst);
+        // Ends a running play at once, rather than leaving it to fail on a
+        // room that is gone.
         closed.send_replace(true);
     });
 }
@@ -506,15 +599,32 @@ fn watch_room(
 #[derive(Deserialize)]
 struct SealedVoiceKey {
     key_version: i64,
+    /// The channel key itself, sealed to a bot allowed to hear; otherwise the
+    /// key derived for this bot alone.
+    #[serde(default)]
+    is_channel_key: bool,
     #[serde(flatten)]
     wrapped: Wrapped,
 }
 
 /// This bot's media key in one channel, and the version of the channel's key
 /// it was derived from.
+#[derive(PartialEq, Eq)]
 struct MediaKey {
     version: i64,
     key: Vec<u8>,
+    is_channel_key: bool,
+}
+
+/// Put a media key where it is used: slot 0, which a bot's own frames carry,
+/// and, when it is the channel key, the slot members encrypt in at its
+/// version. A bot allowed to hear held it in slot 0 alone, so it subscribed
+/// to everyone and decrypted no one at fifteen versions in sixteen.
+fn hold_media_key(provider: &KeyProvider, key: &MediaKey) {
+    provider.set_shared_key(key.key.clone(), BOT_KEY_INDEX);
+    if key.is_channel_key {
+        provider.set_shared_key(key.key.clone(), member_key_index(key.version));
+    }
 }
 
 /// The newest media key sealed for this bot in `channel_id`, if any. One read.
@@ -528,6 +638,7 @@ async fn read_media_key(session: &BotSession, channel_id: &str) -> Result<Option
     Ok(Some(MediaKey {
         version: sealed.key_version,
         key,
+        is_channel_key: sealed.is_channel_key,
     }))
 }
 
@@ -546,10 +657,14 @@ async fn read_media_key(session: &BotSession, channel_id: &str) -> Result<Option
 /// The old key is overwritten in place rather than added beside it, because a
 /// bot's frames always carry slot 0; what was in flight under it is lost,
 /// which is the beat of silence a bot hears at a rotation.
+///
+/// A key sealed again at the same version is taken too when it differs: a
+/// listening grant changed while the bot plays deletes its rows, and the next
+/// member seals the other kind at the version it already had.
 async fn follow_media_key(
     session: BotSession,
     channel_id: String,
-    mut version: i64,
+    mut held: MediaKey,
     provider: KeyProvider,
     mut closed: watch::Receiver<bool>,
     mut key_rings: Option<tokio::sync::broadcast::Receiver<String>>,
@@ -577,14 +692,24 @@ async fn follow_media_key(
                 }
             },
         }
-        match read_media_key(&session, &channel_id).await {
-            Ok(Some(newer)) if newer.version > version => {
-                provider.set_shared_key(newer.key, BOT_KEY_INDEX);
+        let mut read = read_media_key(&session, &channel_id).await;
+        // A call outside `Bot::listen` has nobody renewing its session, and
+        // an hour in every read was refused: sign in again once, here.
+        if matches!(&read, Err(e) if e.is_expired_session()) && session.login().await.is_ok() {
+            read = read_media_key(&session, &channel_id).await;
+        }
+        match read {
+            Ok(Some(newer))
+                if newer.version > held.version
+                    || (newer.version == held.version && newer != held) =>
+            {
+                hold_media_key(&provider, &newer);
                 log::info!(
-                    "voice: media key v{version} -> v{} in {channel_id}",
+                    "voice: media key v{} -> v{} in {channel_id}",
+                    held.version,
                     newer.version
                 );
-                version = newer.version;
+                held = newer;
             }
             Ok(_) => {}
             Err(e) => log::warn!("voice: could not read the media key again: {e}"),
@@ -745,6 +870,13 @@ mod tests {
 
     fn pcm(samples: impl IntoIterator<Item = i16>) -> Vec<u8> {
         samples.into_iter().flat_map(i16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn a_listener_holds_the_channel_key_where_members_encrypt() {
+        assert_eq!(member_key_index(1), 1);
+        assert_eq!(member_key_index(16), 0);
+        assert_eq!(member_key_index(35), 3);
     }
 
     #[test]

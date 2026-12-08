@@ -69,5 +69,28 @@
   "signature": {
     "over": "signed_payload.channel, by server_identity",
     "base64": "7jjW4yf9k72tYh9DuWnDs9gVl6bFNig450dNEt9pxQhtCqGlT5bYRTQ9pBHj6BICEKXUgTVZROVQLIAOx4UPAw=="
+  },
+  "signed_claims": {
+    "server_id": "11111111-2222-4333-8444-555555555555",
+    "user_id": "bbbb2222-0000-4000-8000-000000000002",
+    "playing": {
+      "at": 1765280000000,
+      "game": "Counter-Strike: 2 🎮",
+      "payload": "playing:v1:11111111-2222-4333-8444-555555555555:bbbb2222-0000-4000-8000-000000000002:1765280000000:Counter-Strike: 2 🎮",
+      "signature": "YbOp26RobVToOWleNqw5X7mdgAHrNmZbMx5HVhPfYStj0p31TqRPfc9yFG7wcW2wlyq8TEDP8szNbqoqMaGvAg=="
+    },
+    "here": {
+      "at": 1765280000001,
+      "channel_id": "aaaa1111-0000-4000-8000-000000000001",
+      "sharing": true,
+      "about": "c2VhbGVk",
+      "payload": "here:v1:11111111-2222-4333-8444-555555555555:bbbb2222-0000-4000-8000-000000000002:1765280000001:aaaa1111-0000-4000-8000-000000000001:1:c2VhbGVk",
+      "signature": "vyyCEVup/66pFQRKWHO6HmxNWr03Iq4IqeCZLUqiiF4gYtXhUkldI68aJyruBphTI+VXeNb925+shzjSUWkjAw=="
+    },
+    "here_in_none": {
+      "at": 1765280000002,
+      "payload": "here:v1:11111111-2222-4333-8444-555555555555:bbbb2222-0000-4000-8000-000000000002:1765280000002::0:",
+      "signature": "XVcBY68Kmwxl5hApGjjJEOB8aM8WbgiY6GDgfTnZK9Z+VCGkw0IJz4nQkANjFADm9Dhj+7IvK1s1OxVKsO/ODA=="
+    }
   }
 }

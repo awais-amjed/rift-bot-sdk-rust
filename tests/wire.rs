@@ -217,3 +217,31 @@ fn the_three_invite_shapes() {
         );
     }
 }
+
+/// `WIRE.md` §9: where a bot says it is in voice, signed like a member's.
+#[test]
+fn the_here_payload_and_signature_match_the_vectors() {
+    let v = vectors();
+    let c = &v["signed_claims"];
+    let identity = server_identity(&v);
+    let here = claim_here(
+        s(c, "server_id"),
+        s(c, "user_id"),
+        c["here"]["at"].as_i64().unwrap(),
+        Some(s(c, "here.channel_id")),
+        c["here"]["sharing"].as_bool().unwrap(),
+        Some(s(c, "here.about")),
+    );
+    assert_eq!(here, s(c, "here.payload"));
+    assert_eq!(identity.sign(&here), s(c, "here.signature"));
+    let none = claim_here(
+        s(c, "server_id"),
+        s(c, "user_id"),
+        c["here_in_none"]["at"].as_i64().unwrap(),
+        None,
+        false,
+        None,
+    );
+    assert_eq!(none, s(c, "here_in_none.payload"));
+    assert_eq!(identity.sign(&none), s(c, "here_in_none.signature"));
+}

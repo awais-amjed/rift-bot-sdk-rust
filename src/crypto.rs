@@ -72,6 +72,28 @@ impl ServerIdentity {
     }
 }
 
+/// What a member — or a bot — signs to say where it is in voice (`WIRE.md` §9).
+///
+/// Realtime takes anybody's word for whose `here` a broadcast is, so the apps
+/// believe one only with its sender's signature, by its sign-in key, dated by
+/// the server's clock. Joined with `:`, the free text last; a missing channel
+/// and description are empty, and sharing counts only with a channel.
+pub fn claim_here(
+    server_id: &str,
+    user_id: &str,
+    at: i64,
+    channel_id: Option<&str>,
+    sharing: bool,
+    about: Option<&str>,
+) -> String {
+    let shares = u8::from(sharing && channel_id.is_some());
+    format!(
+        "here:v1:{server_id}:{user_id}:{at}:{}:{shares}:{}",
+        channel_id.unwrap_or(""),
+        about.unwrap_or("")
+    )
+}
+
 /// Check a signature against a raw 32-byte Ed25519 public key.
 ///
 /// The half a *reader* does. A row whose signature does not check out is not

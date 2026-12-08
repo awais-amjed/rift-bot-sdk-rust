@@ -65,6 +65,9 @@ struct Inner {
     /// The calls this session is in, for what it tells members (`voice_location`).
     #[cfg(feature = "voice")]
     voice_places: tokio::sync::Mutex<crate::voice_location::VoicePlaces>,
+    /// How far the server's clock is from this machine's, in milliseconds,
+    /// from its last answer's `Date` header.
+    clock_offset_ms: std::sync::atomic::AtomicI64,
 }
 
 /// A signed-in bot on one server. Cheap to clone: clones share one session.
@@ -123,6 +126,7 @@ impl BotSession {
                 }),
                 #[cfg(feature = "voice")]
                 voice_places: Default::default(),
+                clock_offset_ms: Default::default(),
             }),
         })
     }
@@ -313,7 +317,7 @@ impl BotSession {
 
     /// Read rows through PostgREST, under this bot's row-level security.
     pub async fn select<T: DeserializeOwned>(&self, query: &str) -> Result<Vec<T>> {
-        let res = send(self.rest(Method::GET, query), query).await?;
+        let res = self.send(self.rest(Method::GET, query), query).await?;
         json_of(res, query).await
     }
 
@@ -322,7 +326,7 @@ impl BotSession {
             .rest(Method::POST, table)
             .header("Prefer", "return=minimal")
             .json(row);
-        send(req, table).await.map(drop)
+        self.send(req, table).await.map(drop)
     }
 
     /// An insert that hands the row back: needed only where the id matters.
@@ -335,7 +339,7 @@ impl BotSession {
             .rest(Method::POST, table)
             .header("Prefer", "return=representation")
             .json(row);
-        json_of(send(req, table).await?, table).await
+        json_of(self.send(req, table).await?, table).await
     }
 
     /// Call a database function. The permission check happens inside the
@@ -343,7 +347,7 @@ impl BotSession {
     /// [`call_function`](Self::call_function).
     pub async fn rpc<T: DeserializeOwned>(&self, name: &str, params: &Value) -> Result<Option<T>> {
         let path = format!("rpc/{name}");
-        let res = send(self.rest(Method::POST, &path).json(params), &path).await?;
+        let res = self.send(self.rest(Method::POST, &path).json(params), &path).await?;
         let text = res
             .text()
             .await
@@ -361,14 +365,14 @@ impl BotSession {
             .rest(Method::PATCH, query)
             .header("Prefer", "return=minimal")
             .json(body);
-        send(req, query).await.map(drop)
+        self.send(req, query).await.map(drop)
     }
 
     pub async fn remove(&self, query: &str) -> Result<()> {
         let req = self
             .rest(Method::DELETE, query)
             .header("Prefer", "return=minimal");
-        send(req, query).await.map(drop)
+        self.send(req, query).await.map(drop)
     }
 
     /// A [`patch`](Self::patch) that must change a row, for a write whose
@@ -380,7 +384,7 @@ impl BotSession {
             .rest(Method::PATCH, &format!("{query}&select=id"))
             .header("Prefer", "return=representation")
             .json(body);
-        expect_a_row(json_of(send(req, query).await?, query).await?, query)
+        expect_a_row(json_of(self.send(req, query).await?, query).await?, query)
     }
 
     /// [`remove`](Self::remove), for the same reason as
@@ -389,11 +393,43 @@ impl BotSession {
         let req = self
             .rest(Method::DELETE, &format!("{query}&select=id"))
             .header("Prefer", "return=representation");
-        expect_a_row(json_of(send(req, query).await?, query).await?, query)
+        expect_a_row(json_of(self.send(req, query).await?, query).await?, query)
     }
 
     /// Send one Realtime broadcast without joining its topic: somebody else's
     /// `user:` topic, which the rules let a member send to but never hear.
+    /// Now, in milliseconds, by the server's clock: what a signed `here` is
+    /// dated by (`WIRE.md` §9), so a bot on a machine whose clock is wrong is
+    /// still believed. Learned from the `Date` header of every answer.
+    pub fn server_now_ms(&self) -> i64 {
+        now_ms()
+            + self
+                .inner
+                .clock_offset_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The server answered, saying `date` by its clock. Nothing readable
+    /// changes nothing.
+    pub(crate) fn heard(&self, date: Option<&str>) {
+        if let Some(at) = date.and_then(http_date_ms) {
+            self.inner
+                .clock_offset_ms
+                .store(at - now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// [`send`], noting the server's clock from a good answer.
+    async fn send(&self, req: RequestBuilder, what: &str) -> Result<Response> {
+        let res = send(req, what).await?;
+        self.heard(
+            res.headers()
+                .get(reqwest::header::DATE)
+                .and_then(|v| v.to_str().ok()),
+        );
+        Ok(res)
+    }
+
     pub async fn broadcast(&self, topic: &str, event: &str, payload: &Value) -> Result<()> {
         let req = {
             let auth = self.inner.auth.read().unwrap();
@@ -406,7 +442,7 @@ impl BotSession {
                     "messages": [{ "topic": topic, "event": event, "payload": payload, "private": true }]
                 }))
         };
-        send(req, "broadcast").await.map(drop)
+        self.send(req, "broadcast").await.map(drop)
     }
 
     fn storage(&self, method: Method, bucket: &str, path: &str) -> RequestBuilder {
@@ -436,12 +472,12 @@ impl BotSession {
             .header("Content-Type", content_type)
             .header("x-upsert", "false")
             .body(bytes);
-        send(req, "storage").await.map(drop)
+        self.send(req, "storage").await.map(drop)
     }
 
     /// Delete a file this bot uploaded. Storage lets an uploader remove its own.
     pub async fn remove_object(&self, bucket: &str, path: &str) -> Result<()> {
-        send(self.storage(Method::DELETE, bucket, path), "storage")
+        self.send(self.storage(Method::DELETE, bucket, path), "storage")
             .await
             .map(drop)
     }
@@ -501,6 +537,40 @@ fn plain(error: reqwest::Error) -> String {
     } else {
         error.without_url().to_string()
     }
+}
+
+/// Milliseconds since the epoch, by this machine's clock.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// An HTTP `Date` (`Tue, 09 Dec 2025 11:33:20 GMT`, RFC 9110's IMF-fixdate)
+/// in milliseconds since the epoch, or `None` for anything else.
+fn http_date_ms(date: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = date.split_whitespace().skip(1);
+    let day: i64 = parts.next()?.parse().ok()?;
+    let name = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == name)? as i64 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut time = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, sec) = (time.next()??, time.next()??, time.next()??);
+    if parts.next()? != "GMT" || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400) + h * 3600 + m * 60 + sec) * 1000)
 }
 
 async fn send(req: RequestBuilder, what: &str) -> Result<Response> {
@@ -596,6 +666,59 @@ fn subject_of(token: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_http_date_is_read() {
+        assert_eq!(
+            http_date_ms("Thu, 01 Jan 1970 00:00:01 GMT"),
+            Some(1_000)
+        );
+        assert_eq!(
+            http_date_ms("Tue, 09 Dec 2025 11:33:20 GMT"),
+            Some(1_765_280_000_000)
+        );
+        assert_eq!(http_date_ms("Feb 30 nonsense"), None);
+        assert_eq!(http_date_ms(""), None);
+    }
+
+    #[test]
+    fn the_servers_clock_is_used() {
+        let session = BotSession::for_test("http://127.0.0.1:9", "bot-1");
+        let ahead = now_ms() + 12 * 3_600_000;
+        session.heard(Some(&httpdate_of(ahead)));
+        assert!((session.server_now_ms() - ahead).abs() < 2_000);
+        // A missing or unreadable header changes nothing.
+        session.heard(None);
+        session.heard(Some("garbage"));
+        assert!((session.server_now_ms() - ahead).abs() < 2_000);
+    }
+
+    /// The HTTP date for `ms`, by the same arithmetic run backwards.
+    fn httpdate_of(ms: i64) -> String {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let secs = ms.div_euclid(1000);
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!(
+            "Mon, {d:02} {} {y} {:02}:{:02}:{:02} GMT",
+            MONTHS[(m - 1) as usize],
+            rem / 3600,
+            rem % 3600 / 60,
+            rem % 60
+        )
+    }
 
     #[test]
     fn the_subject_comes_out_of_the_token() {

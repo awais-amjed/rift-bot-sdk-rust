@@ -10,7 +10,10 @@
 //! joining and on leaving, like everybody else.
 //!
 //! The message is the app's own (`VoiceLocations` in `rift-app`): `here`, with
-//! `{v: 1, userId, channelId}`, a null channel meaning "in none".
+//! `{v: 1, userId, channelId}`, a null channel meaning "in none", and `t` and
+//! `sig`: the bot's signature over it, dated by the server's clock
+//! (`WIRE.md` §9). The apps take an unsigned one only from an older SDK, and
+//! will stop.
 
 use serde_json::{Value, json};
 
@@ -23,8 +26,14 @@ pub(crate) fn voice_location_topic(server_id: &str) -> String {
     format!("voice:{server_id}")
 }
 
-pub(crate) fn voice_location(user_id: &str, channel_id: Option<&str>) -> Value {
-    json!({ "v": VOICE_LOCATION_VERSION, "userId": user_id, "channelId": channel_id })
+pub(crate) fn voice_location(user_id: &str, channel_id: Option<&str>, at: i64, sig: &str) -> Value {
+    json!({
+        "v": VOICE_LOCATION_VERSION,
+        "userId": user_id,
+        "channelId": channel_id,
+        "t": at,
+        "sig": sig,
+    })
 }
 
 /// The voice channels one session is connected to, oldest first.
@@ -35,6 +44,7 @@ pub(crate) fn voice_location(user_id: &str, channel_id: Option<&str>) -> Value {
 #[derive(Debug, Default)]
 pub(crate) struct VoicePlaces {
     channels: Vec<String>,
+    last_at: i64,
 }
 
 impl VoicePlaces {
@@ -42,6 +52,13 @@ impl VoicePlaces {
     pub(crate) fn enter(&mut self, channel_id: &str) -> Option<String> {
         self.channels.push(channel_id.to_string());
         Some(channel_id.to_string())
+    }
+
+    /// The time to sign the next message with, given `now` by the server's
+    /// clock: always later than the last, or a reader takes it for a replay.
+    pub(crate) fn next_at(&mut self, now: i64) -> i64 {
+        self.last_at = if now > self.last_at { now } else { self.last_at + 1 };
+        self.last_at
     }
 
     /// Left `channel_id`: where to say this bot is now, or `None` for nowhere.
@@ -72,7 +89,16 @@ pub(crate) async fn announce_place(
         return;
     };
     let topic = voice_location_topic(session.server_id());
-    let payload = voice_location(&user_id, channel_id.as_deref());
+    let at = places.next_at(session.server_now_ms());
+    let sig = session.identity().sign(&crate::crypto::claim_here(
+        session.server_id(),
+        &user_id,
+        at,
+        channel_id.as_deref(),
+        false,
+        None,
+    ));
+    let payload = voice_location(&user_id, channel_id.as_deref(), at, &sig);
     let mut result = session
         .broadcast(&topic, VOICE_LOCATION_EVENT, &payload)
         .await;
@@ -105,12 +131,12 @@ mod tests {
         assert_eq!(VOICE_LOCATION_EVENT, "here");
         assert_eq!(voice_location_topic("s"), "voice:s");
         assert_eq!(
-            voice_location("u", Some("c")),
-            json!({ "v": 1, "userId": "u", "channelId": "c" })
+            voice_location("u", Some("c"), 5, "c2ln"),
+            json!({ "v": 1, "userId": "u", "channelId": "c", "t": 5, "sig": "c2ln" })
         );
         assert_eq!(
-            voice_location("u", None),
-            json!({ "v": 1, "userId": "u", "channelId": null })
+            voice_location("u", None, 6, "c2ln"),
+            json!({ "v": 1, "userId": "u", "channelId": null, "t": 6, "sig": "c2ln" })
         );
     }
 
@@ -135,6 +161,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_message_is_the_apps_signed() {
+        let server = TestServer::start(|_| (202, Value::Null)).await;
+        let session = server.session("bot-1");
+        announce_place(&session, |p| p.enter("chan")).await;
+        let sent = server.requests.lock().unwrap()[0].body["messages"][0]["payload"].clone();
+        let at = sent["t"].as_i64().unwrap();
+        assert!((at - session.server_now_ms()).abs() < 5_000);
+        assert!(crate::crypto::verify_signature(
+            &crate::crypto::claim_here("server-1", "bot-1", at, Some("chan"), false, None),
+            sent["sig"].as_str().unwrap(),
+            &session.identity().public_key,
+        ));
+    }
+
+    #[test]
+    fn times_only_go_up() {
+        let mut places = VoicePlaces::default();
+        let first = places.next_at(1_000);
+        let second = places.next_at(1_000);
+        let third = places.next_at(900);
+        assert_eq!(first, 1_000);
+        assert!(second > first);
+        assert!(third > second);
+    }
+
+    #[tokio::test]
     async fn joining_then_leaving_says_both_in_order_on_the_voice_topic() {
         let server = TestServer::start(|_| (202, Value::Null)).await;
         let session = server.session("bot-1");
@@ -148,15 +200,18 @@ mod tests {
             .filter(|r| r.path == "/realtime/v1/api/broadcast")
             .map(|r| r.body["messages"][0].clone())
             .collect();
+        let said: Vec<(Value, Value, Value)> = sent
+            .iter()
+            .map(|m| (m["topic"].clone(), m["event"].clone(), m["payload"]["channelId"].clone()))
+            .collect();
         assert_eq!(
-            sent,
+            said,
             vec![
-                json!({ "topic": "voice:server-1", "event": "here", "private": true,
-                        "payload": { "v": 1, "userId": "bot-1", "channelId": "chan" } }),
-                json!({ "topic": "voice:server-1", "event": "here", "private": true,
-                        "payload": { "v": 1, "userId": "bot-1", "channelId": null } }),
+                (json!("voice:server-1"), json!("here"), json!("chan")),
+                (json!("voice:server-1"), json!("here"), Value::Null),
             ]
         );
+        assert!(sent[1]["payload"]["t"].as_i64() > sent[0]["payload"]["t"].as_i64());
     }
 
     #[tokio::test]

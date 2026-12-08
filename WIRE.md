@@ -379,6 +379,55 @@ than losing the message.
 
 ---
 
+## 9. Signed claims
+
+Realtime lets any member put any user id on a presence entry or a broadcast.
+Two things a member says about themselves have nothing else to vouch for them,
+so they are signed with the member's **sign-in key** for the server (the
+Ed25519 key of §2 that messages are signed with, `users.public_key`), and
+checked against the key the server lists for that user. Never the chat key:
+that one is X25519 and seals, it cannot sign.
+
+```
+playing:v1:<serverId>:<userId>:<playingAt>:<playing>
+here:v1:<serverId>:<userId>:<t>:<channelId>:<sharing>:<about>
+```
+
+Joined with `:` as in §3, the free text last. `playingAt` and `t` are integer
+milliseconds since the epoch **by the server's clock**: a client learns its
+offset from the `Date` header of the server's answers, so a device whose own
+clock is hours out still signs a time others accept. In `here`, a missing
+`channelId` (left voice) and `about` are the empty string, and `sharing` is
+`1` only with a channel, `0` otherwise. The signature is base64 Ed25519 over
+the UTF-8 bytes of the string.
+
+**The game** rides the presence entry (`{userId, displayName, playing,
+playingAt, playingSig}`). It is signed when it changes, and again once a
+signature is 20 hours old. A reader shows it only if the signature is good and
+`playingAt` is at most 24 hours old and at most 5 minutes ahead; with several
+entries for one user, the newest good one. The name is checked exactly as
+signed and only then cut to 64 characters for display. Presence itself — being
+online — is not signed: proving it would mean re-signing on a timer, and every
+re-sign reaches everyone online.
+
+**`here`** adds `t` and `sig` to its message (`v` stays `1`). A reader takes one
+only if `t` is within 2 minutes of its own server time either way **and**
+greater than the last `t` it took from that user, so an old one replayed after
+the user moved changes nothing. A sender's times only go up: a second `here`
+in the same millisecond is signed one later.
+
+Anything signed but wrong — a bad signature, a time outside its window — is
+dropped silently, like a forged message (§3). An **unsigned** `here`, from an
+app or SDK older than this, still places its user and shows them sharing, but
+never with an `about`, and not at all once a signed `here` from that user has
+been taken. A later release stops taking unsigned ones. An unsigned game is
+never shown.
+
+`wire_vectors.json` carries both payloads and their signatures under
+`signed_claims`, signed by `server_identity`.
+
+---
+
 ## Out of scope
 
 The channel keyring itself, the links that chain its versions

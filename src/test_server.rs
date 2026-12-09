@@ -27,6 +27,15 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub async fn start(handler: impl Fn(&Request) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        Self::start_dated(None, handler).await
+    }
+
+    /// [`start`](Self::start), each answer carrying `date` as its `Date`
+    /// header: a server whose clock is not this machine's.
+    pub async fn start_dated(
+        date: Option<String>,
+        handler: impl Fn(&Request) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -39,6 +48,7 @@ impl TestServer {
                 };
                 let handler = handler.clone();
                 let seen = seen.clone();
+                let date = date.clone();
                 tokio::spawn(async move {
                     let Some(request) = read_request(&mut tcp).await else {
                         return;
@@ -46,8 +56,9 @@ impl TestServer {
                     seen.lock().unwrap().push(request.clone());
                     let (status, body) = handler(&request);
                     let body = body.to_string();
+                    let date = date.map(|d| format!("Date: {d}\r\n")).unwrap_or_default();
                     let response = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{date}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );

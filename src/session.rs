@@ -176,6 +176,7 @@ impl BotSession {
             None,
             "resolve_invite",
             &json!({ "invite_code": invite.invite_code }),
+            |_| {},
         )
         .await?;
         let server_id = resolved["server_id"]
@@ -396,8 +397,6 @@ impl BotSession {
         expect_a_row(json_of(self.send(req, query).await?, query).await?, query)
     }
 
-    /// Send one Realtime broadcast without joining its topic: somebody else's
-    /// `user:` topic, which the rules let a member send to but never hear.
     /// Now, in milliseconds, by the server's clock: what a signed `here` is
     /// dated by (`WIRE.md` §9), so a bot on a machine whose clock is wrong is
     /// still believed. Learned from the `Date` header of every answer.
@@ -430,6 +429,8 @@ impl BotSession {
         Ok(res)
     }
 
+    /// Send one Realtime broadcast without joining its topic: somebody else's
+    /// `user:` topic, which the rules let a member send to but never hear.
     pub async fn broadcast(&self, topic: &str, event: &str, payload: &Value) -> Result<()> {
         let req = {
             let auth = self.inner.auth.read().unwrap();
@@ -491,6 +492,7 @@ impl BotSession {
             token.as_deref(),
             name,
             body,
+            |date| self.heard(date),
         )
         .await
     }
@@ -502,6 +504,7 @@ async fn call_function_with(
     token: Option<&str>,
     name: &str,
     body: &Value,
+    heard: impl FnOnce(Option<&str>),
 ) -> Result<Value> {
     let mut req = http.post(format!("{url}/functions/v1/{name}")).json(body);
     if let Some(token) = token {
@@ -511,6 +514,13 @@ async fn call_function_with(
         .send()
         .await
         .map_err(|e| BotError::new(format!("{name}: {}", plain(e))))?;
+    // Login and the voice token come through here, before any other answer:
+    // the first `here` is dated by this.
+    heard(
+        res.headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let status = res.status().as_u16();
     let json: Value = res
         .json()
@@ -693,8 +703,20 @@ mod tests {
         assert!((session.server_now_ms() - ahead).abs() < 2_000);
     }
 
+    #[tokio::test]
+    async fn an_edge_function_answer_sets_the_clock() {
+        let ahead = now_ms() + 3 * 3_600_000;
+        let server = crate::test_server::TestServer::start_dated(Some(httpdate_of(ahead)), |_| {
+            (200, json!({ "success": true, "data": {} }))
+        })
+        .await;
+        let session = server.session("bot-1");
+        session.call_function("voice_token", &json!({})).await.unwrap();
+        assert!((session.server_now_ms() - ahead).abs() < 2_000);
+    }
+
     /// The HTTP date for `ms`, by the same arithmetic run backwards.
-    fn httpdate_of(ms: i64) -> String {
+    pub(crate) fn httpdate_of(ms: i64) -> String {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];

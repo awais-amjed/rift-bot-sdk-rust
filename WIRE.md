@@ -412,9 +412,15 @@ re-sign reaches everyone online.
 
 **`here`** adds `t` and `sig` to its message (`v` stays `1`). A reader takes one
 only if `t` is within 2 minutes of its own server time either way **and**
-greater than the last `t` it took from that user, so an old one replayed after
-the user moved changes nothing. A sender's times only go up: a second `here`
-in the same millisecond is signed one later.
+greater than the last `t` it took from that user (remembered while the app
+runs), so an old one replayed after the user moved changes nothing. A sender's
+times only go up: a second `here` in the same millisecond is signed one later.
+The exception is a last `t` more than those 2 minutes ahead of the sender's
+clock now: it was dated by a clock since put right and no reader took it, so
+the next starts again from now. A client signs nothing until the server has
+answered it once, or a few seconds have passed. A signed `here` whose sender's
+key has not reached the reader yet is held, a few per sender for up to 5
+minutes, and judged when the key comes by the time it arrived.
 
 Anything signed but wrong — a bad signature, a time outside its window — is
 dropped silently, like a forged message (§3). An **unsigned** `here`, from an

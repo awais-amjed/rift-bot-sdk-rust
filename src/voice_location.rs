@@ -36,6 +36,9 @@ pub(crate) fn voice_location(user_id: &str, channel_id: Option<&str>, at: i64, s
     })
 }
 
+/// How far from a reader's clock a signed `here` may be (`WIRE.md` §9).
+const HERE_WINDOW_MS: i64 = 120_000;
+
 /// The voice channels one session is connected to, oldest first.
 ///
 /// A member's app holds one channel per person, so a bot in two calls at once
@@ -56,8 +59,15 @@ impl VoicePlaces {
 
     /// The time to sign the next message with, given `now` by the server's
     /// clock: always later than the last, or a reader takes it for a replay.
+    /// Unless the last is further ahead than any reader takes (`WIRE.md` §9's
+    /// two minutes): dated by a clock since put right, nobody took it, and
+    /// every one after it would be refused too.
     pub(crate) fn next_at(&mut self, now: i64) -> i64 {
-        self.last_at = if now > self.last_at { now } else { self.last_at + 1 };
+        self.last_at = if now > self.last_at || self.last_at - now > HERE_WINDOW_MS {
+            now
+        } else {
+            self.last_at + 1
+        };
         self.last_at
     }
 
@@ -184,6 +194,18 @@ mod tests {
         assert_eq!(first, 1_000);
         assert!(second > first);
         assert!(third > second);
+    }
+
+    #[test]
+    fn a_time_far_ahead_of_the_clock_starts_again_from_now() {
+        // Dated by a clock since put right: no reader took it.
+        let mut places = VoicePlaces::default();
+        places.next_at(1_000 + 5 * 3_600_000);
+        assert_eq!(places.next_at(1_000), 1_000);
+        // A little ahead still only goes up.
+        let mut places = VoicePlaces::default();
+        places.next_at(2_000);
+        assert_eq!(places.next_at(1_000), 2_001);
     }
 
     #[tokio::test]
